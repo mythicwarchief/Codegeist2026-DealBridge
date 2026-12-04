@@ -1,3 +1,4 @@
+
 modules:
   jira:globalPage:
     - key: dealbridge-hello-world-page
@@ -5,15 +6,38 @@ modules:
       resolver:
         function: resolver
       title: DealBridge
+
   function:
     - key: resolver
       handler: index.handler
+
 resources:
   - key: main
     path: static/hello-world/build
+
+permissions:
+  scopes:
+    - storage:app
+
 app:
   runtime:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
+
   id: ari:cloud:ecosystem::app/69e2bc80-7e8f-4701-a6ab-87bd27fd1abd
+
+  storage:
+    entities:
+      - name: commitment
+        attributes:
+          data:
+            type: any
+          createdAt:
+            type: string
+          updatedAt:
+            type: string
+        indexes:
+          - name: by-created-at
+            range:
+              - createdAt
