@@ -1,5 +1,5 @@
 import Resolver from '@forge/resolver';
-import { kvs, SortOrder } from '@forge/kvs';
+import { kvs, Sort } from '@forge/kvs';
 import { randomUUID } from 'crypto';
 
 const resolver = new Resolver();
@@ -142,7 +142,7 @@ resolver.define('listCommitments', async (req) => {
   let query = commitments
     .query()
     .index('by-created-at')
-    .sort(SortOrder.DESC)
+    .sort(Sort.DESC)
     .limit(limit);
 
   if (payload.cursor) {
