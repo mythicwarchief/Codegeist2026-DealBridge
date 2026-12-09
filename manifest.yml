@@ -41,3 +41,18 @@ app:
           - name: by-created-at
             range:
               - createdAt
+
+      - name: audit-event
+        attributes:
+          data:
+            type: any
+          commitmentId:
+            type: string
+          createdAt:
+            type: string
+        indexes:
+          - name: by-commitment-created
+            partition:
+              - commitmentId
+            range:
+              - createdAt

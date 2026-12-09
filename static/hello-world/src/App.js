@@ -61,7 +61,6 @@ const emptyForm = {
   due: '',
   description: '',
   status: 'Needs approval',
-  risk: 'Unassessed',
 };
 
 function fromApi(record) {
@@ -76,6 +75,8 @@ function fromApi(record) {
     due: record.dueDate || '',
     status: API_TO_STATUS[record.status] || 'Needs approval',
     risk: API_TO_RISK[record.riskLevel] || 'Unassessed',
+    riskAssessment: record.riskAssessment || null,
+    riskAssessmentHistory: record.riskAssessmentHistory || [],
     jira: record.jiraIssueKey || 'Not linked',
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -92,7 +93,6 @@ function toApi(form) {
     owner: form.owner.trim(),
     dueDate: form.due || '',
     status: STATUS_TO_API[form.status] || 'pending',
-    riskLevel: RISK_TO_API[form.risk] || 'unassessed',
   };
 }
 
@@ -125,6 +125,7 @@ export default function App() {
   const [deletingId, setDeletingId] = useState(null);
   const [pageError, setPageError] = useState('');
   const [notice, setNotice] = useState('');
+  const [reassessingId, setReassessingId] = useState(null);
 
   async function loadCommitments() {
     setLoading(true);
@@ -179,7 +180,6 @@ export default function App() {
       due: item.due || '',
       description: item.description || '',
       status: item.status,
-      risk: item.risk,
     });
     setFormError('');
     setModal('edit');
@@ -245,6 +245,39 @@ export default function App() {
     }
   }
 
+  async function reassessCommitment(item) {
+  setReassessingId(item.id);
+  setPageError('');
+
+  try {
+    const result = await invoke('assessCommitment', {
+      id: item.id,
+    });
+
+    const updatedItem = fromApi(result);
+
+    setCommitments(current =>
+      current.map(record =>
+        record.id === item.id ? updatedItem : record
+      )
+    );
+
+    if (selected?.id === item.id) {
+      setSelected(updatedItem);
+    }
+
+    setNotice(
+      `Risk reassessed: ${updatedItem.risk} (${result.riskAssessment.score}/100).`
+    );
+  } catch (error) {
+    setPageError(
+      error?.message || 'Unable to reassess commitment risk.'
+    );
+  } finally {
+    setReassessingId(null);
+  }
+}
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">D</div><div><div className="brand-name">DealBridge</div><div className="brand-caption">COMMITMENT GOVERNANCE</div></div></div>
@@ -266,7 +299,13 @@ export default function App() {
           {page === 'overview' && <Overview commitments={commitments} onLedger={() => setPage('ledger')} onCreate={openCreate} onApprovals={() => setPage('approvals')} />}
           {page === 'ledger' && <Ledger items={filtered} query={query} setQuery={setQuery} status={status} setStatus={setStatus} risk={risk} setRisk={setRisk} onCreate={openCreate} onView={item => { setSelected(item); setModal('view'); }} onEdit={openEdit} onDelete={deleteCommitment} deletingId={deletingId} />}
           {page === 'approvals' && <Approvals items={commitments} onView={item => { setSelected(item); setModal('view'); }} />}
-          {page === 'risks' && <Risks items={commitments} />}
+          {page === 'risks' && (
+            <Risks
+              items={commitments}
+              onReassess={reassessCommitment}
+              reassessingId={reassessingId}
+            />
+          )}
           {['connections', 'evidence', 'settings'].includes(page) && <IntegrationPage page={page} />}
         </>}
       </div>
@@ -301,7 +340,6 @@ export default function App() {
             <div className="form-field"><label htmlFor="commitment-owner">Owner *</label><input id="commitment-owner" value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="Responsible person" maxLength={150} /></div>
             <label className="form-field">Due date *<input type="date" value={form.due} onChange={e => setForm({ ...form, due: e.target.value })} /></label>
             {modal === 'edit' && <label className="form-field">Lifecycle status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{Object.keys(STATUS_TO_API).map(x => <option key={x}>{x}</option>)}</select></label>}
-            {modal === 'edit' && <label className="form-field">Risk level<select value={form.risk} onChange={e => setForm({ ...form, risk: e.target.value })}>{Object.keys(RISK_TO_API).map(x => <option key={x}>{x}</option>)}</select></label>}
             <label className="form-field form-span-2">Description<textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="Describe exactly what was promised, including scope or acceptance criteria." rows="4" maxLength={2000} /></label>
           </div>
           {formError && <div className="form-error" role="alert">{formError}</div>}
@@ -385,13 +423,182 @@ function Approvals({ items, onView }) {
   return <><Heading eyebrow="GOVERNANCE" title="Approval Queue" description="Review proposed customer commitments before they become delivery obligations." /><div className="panel queue-panel"><div className="panel-header"><div><h2>Pending reviews</h2><p>{pending.length} commitments need a decision</p></div><span className="status-pill purple">Human review required</span></div>{pending.map(x => <div className="queue-item" key={x.id}><div className="queue-copy"><strong>{x.title}</strong><span>{x.customer} · {displayId(x.id)} · Owner: {x.owner}</span><div className="queue-tags"><Risk value={x.risk} /><span>Due {x.due || 'not set'}</span></div></div><div className="queue-actions"><button className="secondary-button" onClick={() => onView(x)}>View details</button></div></div>)}{pending.length === 0 && <div className="empty-state">No commitments are awaiting review.</div>}</div></>;
 }
 
-function Risks({ items }) {
-  const atRisk = items.filter(x => ['High', 'Critical', 'Medium'].includes(x.risk));
-  const high = items.filter(x => ['High', 'Critical'].includes(x.risk));
-  return <><Heading eyebrow="GOVERNANCE" title="Risk Monitor" description="Surface delivery risks early, with a clear path from signal to accountable action." />
-    <div className="risk-summary"><div className="panel risk-summary-card"><span className="eyebrow">OPEN RISK SIGNALS</span><strong>{atRisk.length}</strong><span>Stored commitments rated medium risk or above</span></div><div className="panel risk-summary-card"><span className="eyebrow">HIGH PRIORITY</span><strong className="red-text">{high.length}</strong><span>Require mitigation review</span></div></div>
-    <div className="panel"><div className="panel-header"><div><h2>Risk register</h2><p>Risk levels are recorded assessments, not automated feasibility verdicts</p></div></div>{atRisk.map(x => <div className="risk-row" key={x.id}><Risk value={x.risk} /><div><strong>{x.title}</strong><span>{x.customer} · {displayId(x.id)}</span></div><Status value={x.status} /><span className="risk-owner">{x.owner}</span></div>)}{atRisk.length === 0 && <div className="empty-state">No open risk signals.</div>}</div>
-  </>;
+
+function Risks({ items, onReassess, reassessingId }) {
+  const atRisk = items.filter(
+    item => item.riskAssessment &&
+      item.riskAssessment.score >= 25
+  );
+
+  const high = items.filter(
+    item => item.riskAssessment &&
+      item.riskAssessment.score >= 50
+  );
+
+  const assessed = items.filter(item => item.riskAssessment);
+
+  return (
+    <>
+      <Heading
+        eyebrow="GOVERNANCE"
+        title="Risk Monitor"
+        description="Explainable commitment risk assessments generated by the DealBridge risk engine."
+      />
+
+      <div className="risk-summary">
+        <div className="panel risk-summary-card">
+          <span className="eyebrow">ASSESSED COMMITMENTS</span>
+          <strong>{assessed.length}</strong>
+          <span>Commitments evaluated by the engine</span>
+        </div>
+
+        <div className="panel risk-summary-card">
+          <span className="eyebrow">MEDIUM OR ABOVE</span>
+          <strong>{atRisk.length}</strong>
+          <span>Require attention or monitoring</span>
+        </div>
+
+        <div className="panel risk-summary-card">
+          <span className="eyebrow">HIGH PRIORITY</span>
+          <strong className="red-text">{high.length}</strong>
+          <span>High and critical risk assessments</span>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>Risk register</h2>
+            <p>
+              Rule-based scores with evidence and explanations.
+              These are advisory, not approval decisions.
+            </p>
+          </div>
+        </div>
+
+        {atRisk.map(item => {
+          const assessment = item.riskAssessment;
+
+          return (
+            <div className="risk-row" key={item.id}>
+              <Risk value={item.risk} />
+
+              <div style={{ flex: 1 }}>
+                <strong>{item.title}</strong>
+                <span>
+                  {item.customer} · {displayId(item.id)}
+                </span>
+
+                <div style={{ marginTop: 8 }}>
+                  <strong>
+                    Score: {assessment.score}/100
+                  </strong>
+                  <p>{assessment.summary}</p>
+                </div>
+
+                {assessment.factors.map(factor => (
+                  <div
+                    key={factor.id}
+                    style={{
+                      marginTop: 12,
+                      padding: 12,
+                      background: 'rgba(128,128,128,0.08)',
+                      borderRadius: 8,
+                    }}
+                  >
+                    <strong>
+                      {factor.title} (+{factor.points})
+                    </strong>
+
+                    <p>{factor.evidence}</p>
+                    <p>{factor.explanation}</p>
+
+                    <small>
+                      Basis: {factor.basis}
+                    </small>
+                  </div>
+                ))}
+
+                {assessment.missingData.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <strong>Missing information</strong>
+                    <ul>
+                      {assessment.missingData.map((entry, index) => (
+                        <li key={index}>{entry}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <small>
+                  Engine v{assessment.engineVersion} ·
+                  Assessed {assessment.assessedOn} ·
+                  {item.riskAssessmentHistory.length} stored assessments
+                </small>
+              </div>
+
+              <div>
+                <button
+                  className="secondary-button"
+                  onClick={() => onReassess(item)}
+                  disabled={reassessingId === item.id}
+                >
+                  {reassessingId === item.id
+                    ? 'Assessing…'
+                    : 'Reassess'}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+
+        {atRisk.length === 0 && (
+          <div className="empty-state">
+            No medium-or-higher risk assessments.
+            Create or reassess commitments to populate this register.
+          </div>
+        )}
+      </div>
+
+      <div className="panel" style={{ marginTop: 20 }}>
+        <div className="panel-header">
+          <div>
+            <h2>Assessment coverage</h2>
+            <p>
+              Commitments that have not yet received an assessment.
+            </p>
+          </div>
+        </div>
+
+        {items
+          .filter(item => !item.riskAssessment)
+          .map(item => (
+            <div className="risk-row" key={item.id}>
+              <div>
+                <strong>{item.title}</strong>
+                <span>{item.customer} · {displayId(item.id)}</span>
+              </div>
+
+              <button
+                className="secondary-button"
+                onClick={() => onReassess(item)}
+                disabled={reassessingId === item.id}
+              >
+                {reassessingId === item.id
+                  ? 'Assessing…'
+                  : 'Assess now'}
+              </button>
+            </div>
+          ))}
+
+        {items.every(item => item.riskAssessment) && (
+          <div className="empty-state">
+            All stored commitments have an assessment.
+          </div>
+        )}
+      </div>
+    </>
+  );
 }
 
 function IntegrationPage({ page }) {
