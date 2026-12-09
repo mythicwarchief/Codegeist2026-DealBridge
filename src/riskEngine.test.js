@@ -53,6 +53,14 @@ test('closed commitments are not assessed', () => {
   assert.deepEqual(result.factors, []);
 });
 
+test('all recorded final outcomes are treated as closed', () => {
+  for (const status of ['fulfilled', 'delayed', 'partially_fulfilled', 'cancelled']) {
+    const result = assess(make({ status, dueDate: '2026-01-01' }), TODAY);
+    assert.equal(result.score, 0, `${status} should not be scored as open delivery work`);
+    assert.equal(result.factors.length, 0);
+  }
+});
+
 // DEADLINES
 
 test('overdue open commitment', () => {

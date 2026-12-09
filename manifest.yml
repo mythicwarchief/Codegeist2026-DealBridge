@@ -11,6 +11,11 @@ modules:
     - key: resolver
       handler: index.handler
 
+  llm:
+    - key: dealbridge-llm
+      model:
+        - claude
+
 resources:
   - key: main
     path: static/hello-world/build
@@ -20,6 +25,10 @@ permissions:
     - storage:app
 
 app:
+  package:
+    extraFiles:
+      - src/intelligence/models/**/*
+
   runtime:
     name: nodejs24.x
     memoryMB: 256

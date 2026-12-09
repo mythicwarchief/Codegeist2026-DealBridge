@@ -9,6 +9,8 @@ const STATUS_TO_API = {
   Rejected: 'rejected',
   'In progress': 'in_progress',
   Fulfilled: 'fulfilled',
+  Delayed: 'delayed',
+  'Partially fulfilled': 'partially_fulfilled',
   Renegotiated: 'renegotiated',
   Cancelled: 'cancelled',
 };
@@ -63,6 +65,16 @@ const emptyForm = {
   status: 'Needs approval',
 };
 
+const emptyClosureForm = {
+  outcome: 'fulfilled',
+  actualCompletionDate: '',
+  delayReason: '',
+  incompleteWorkExplanation: '',
+  cancellationReason: '',
+  lessonsLearned: '',
+  closureNotes: '',
+};
+
 function fromApi(record) {
   return {
     id: record.id,
@@ -77,6 +89,7 @@ function fromApi(record) {
     risk: API_TO_RISK[record.riskLevel] || 'Unassessed',
     riskAssessment: record.riskAssessment || null,
     riskAssessmentHistory: record.riskAssessmentHistory || [],
+    closure: record.closure || null,
     jira: record.jiraIssueKey || 'Not linked',
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -104,6 +117,7 @@ function displayId(id) {
 const navigation = [
   { id: 'overview', label: 'Overview', group: 'WORKSPACE', icon: '▦' },
   { id: 'ledger', label: 'Commitment Ledger', group: 'WORKSPACE', icon: '▤' },
+  { id: 'extraction', label: 'Extract from Text', group: 'WORKSPACE', icon: '✦' },
   { id: 'approvals', label: 'Approval Queue', group: 'GOVERNANCE', icon: '✓' },
   { id: 'risks', label: 'Risk Monitor', group: 'GOVERNANCE', icon: '◈' },
   { id: 'connections', label: 'Jira Connections', group: 'INTEGRATIONS', icon: '↗' },
@@ -126,7 +140,16 @@ export default function App() {
   const [pageError, setPageError] = useState('');
   const [notice, setNotice] = useState('');
   const [reassessingId, setReassessingId] = useState(null);
-
+  // PHASE 2: TEXT EXTRACTION
+  const [sourceText, setSourceText] = useState('');
+  const [extraction, setExtraction] = useState(null);
+  const [extracting, setExtracting] = useState(false);
+  const [extractionError, setExtractionError] = useState('');
+  const [historical, setHistorical] = useState(null);
+  const [historicalLoading, setHistoricalLoading] = useState(false);
+  const [historicalError, setHistoricalError] = useState('');
+  const [backfill, setBackfill] = useState({ cursor: null, running: false, summary: null });
+  const [closureForm, setClosureForm] = useState(emptyClosureForm);
   async function loadCommitments() {
     setLoading(true);
     setPageError('');
@@ -278,6 +301,145 @@ export default function App() {
   }
 }
 
+async function loadHistoricalMatches(item) {
+  if (!item?.id) return;
+  setHistoricalLoading(true);
+  setHistoricalError('');
+  setHistorical(null);
+  try {
+    const result = await invoke('getHistoricalMatches', { id: item.id });
+    setHistorical(result);
+  } catch (error) {
+    setHistoricalError(error?.message || 'Unable to retrieve historical commitments.');
+  } finally {
+    setHistoricalLoading(false);
+  }
+}
+
+useEffect(() => {
+  if (modal === 'view' && selected?.id) loadHistoricalMatches(selected);
+}, [modal, selected?.id]);
+
+function openClose(item) {
+  setSelected(item);
+  setClosureForm(emptyClosureForm);
+  setFormError('');
+  setModal('close');
+}
+
+async function submitClosure(event) {
+  event.preventDefault();
+  if (!selected?.id) return;
+  setSaving(true);
+  setFormError('');
+  try {
+    const closed = await invoke('closeCommitment', {
+      id: selected.id,
+      ...closureForm,
+    });
+    const updated = fromApi(closed);
+    setCommitments(current => current.map(item => item.id === updated.id ? updated : item));
+    setSelected(updated);
+    setModal('view');
+    setNotice('Final outcome recorded in historical audit storage.');
+  } catch (error) {
+    setFormError(error?.message || 'Unable to record this commitment outcome.');
+  } finally {
+    setSaving(false);
+  }
+}
+
+async function runEmbeddingBackfill(retryIds) {
+  setBackfill(current => ({ ...current, running: true }));
+  setHistoricalError('');
+  try {
+    const result = await invoke('backfillEmbeddings', retryIds
+      ? { retryIds }
+      : { cursor: backfill.cursor });
+    setBackfill(current => ({
+      ...current,
+      cursor: retryIds ? current.cursor : result.nextCursor,
+      running: false,
+      summary: result,
+    }));
+    if (selected) await loadHistoricalMatches(selected);
+  } catch (error) {
+    setBackfill(current => ({ ...current, running: false }));
+    setHistoricalError(error?.message || 'Embedding backfill failed. You can retry this batch.');
+  }
+}
+
+async function handleExtraction() {
+  if (!sourceText.trim()) {
+    setExtractionError('Please enter source text first.');
+    return;
+  }
+
+  setExtracting(true);
+  setExtractionError('');
+  setExtraction(null);
+
+  try {
+    const result = await invoke('extractCommitment', {
+      text: sourceText,
+    });
+
+    setExtraction(result.extraction);
+    setNotice('Commitment extraction completed. Review the draft below.');
+  } catch (error) {
+    setExtractionError(
+      error?.message || 'Unable to extract commitment details.'
+    );
+  } finally {
+    setExtracting(false);
+  }
+}
+
+
+async function handleCreateFromExtraction(draft) {
+  if (
+    !draft.title.trim() ||
+    !draft.customer.trim() ||
+    !draft.owner.trim() ||
+    !draft.dueDate
+  ) {
+    setExtractionError(
+      'Title, customer, owner and due date are required before saving.'
+    );
+    return;
+  }
+
+  setExtractionError('');
+
+  const descriptionParts = [
+    draft.description,
+  ].filter(Boolean);
+
+  try {
+    const created = await invoke('createCommitment', {
+      title: draft.title,
+      customer: draft.customer,
+      dealName: draft.dealName,
+      category: draft.category,
+      owner: draft.owner,
+      dueDate: draft.dueDate,
+      description: descriptionParts.join('\n\n'),
+      acceptanceCriteria: draft.acceptanceCriteria || '',
+      additionalObligations: draft.additionalObligations || [],
+    });
+
+    setCommitments(current => [fromApi(created), ...current]);
+    setExtraction(null);
+    setSourceText('');
+    setPage('ledger');
+    setNotice('Extracted commitment reviewed and saved successfully.');
+  } catch (error) {
+    setExtractionError(
+      error?.message || 'Unable to create the commitment.'
+    );
+  }
+}
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">D</div><div><div className="brand-name">DealBridge</div><div className="brand-caption">COMMITMENT GOVERNANCE</div></div></div>
@@ -298,6 +460,18 @@ export default function App() {
         {loading ? <div className="storage-loading"><div className="loading-spinner" /><strong>Loading commitments</strong><span>Retrieving records from Forge storage…</span></div> : <>
           {page === 'overview' && <Overview commitments={commitments} onLedger={() => setPage('ledger')} onCreate={openCreate} onApprovals={() => setPage('approvals')} />}
           {page === 'ledger' && <Ledger items={filtered} query={query} setQuery={setQuery} status={status} setStatus={setStatus} risk={risk} setRisk={setRisk} onCreate={openCreate} onView={item => { setSelected(item); setModal('view'); }} onEdit={openEdit} onDelete={deleteCommitment} deletingId={deletingId} />}
+          {page === 'extraction' && (
+            <ExtractionPage
+              sourceText={sourceText}
+              setSourceText={setSourceText}
+              extraction={extraction}
+              setExtraction={setExtraction}
+              extracting={extracting}
+              error={extractionError}
+              onExtract={handleExtraction}
+              onCreate={handleCreateFromExtraction}
+            />
+          )}
           {page === 'approvals' && <Approvals items={commitments} onView={item => { setSelected(item); setModal('view'); }} />}
           {page === 'risks' && (
             <Risks
@@ -314,7 +488,7 @@ export default function App() {
     {modal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !saving) setModal(null); }}>
       <section className="commitment-modal" role="dialog" aria-modal="true" aria-labelledby="commitment-modal-title">
         <div className="modal-heading">
-          <div><div className="eyebrow">COMMITMENT MANAGEMENT</div><h2 id="commitment-modal-title">{modal === 'create' ? 'New commitment' : modal === 'edit' ? 'Edit commitment' : 'Commitment details'}</h2><p>{modal === 'view' ? `Record ${displayId(selected?.id)}` : 'Capture the customer promise and assign clear ownership.'}</p></div>
+          <div><div className="eyebrow">COMMITMENT MANAGEMENT</div><h2 id="commitment-modal-title">{modal === 'create' ? 'New commitment' : modal === 'edit' ? 'Edit commitment' : modal === 'close' ? 'Record final outcome' : 'Commitment details'}</h2><p>{modal === 'view' ? `Record ${displayId(selected?.id)}` : modal === 'close' ? 'Preserve the delivery outcome and lessons for future decisions.' : 'Capture the customer promise and assign clear ownership.'}</p></div>
           <button className="modal-close" onClick={() => setModal(null)} aria-label="Close" disabled={saving}>×</button>
         </div>
         {modal === 'view' && selected ? <div className="detail-content">
@@ -330,8 +504,22 @@ export default function App() {
             <Detail label="Record ID" value={displayId(selected.id)} />
           </div>
           <div className="detail-description"><strong>Description</strong><p>{selected.description || 'No description provided.'}</p></div>
-          <div className="modal-actions"><button className="secondary-button" onClick={() => openEdit(selected)}>Edit commitment</button><button className="danger-button" onClick={() => deleteCommitment(selected)}>Delete</button></div>
-        </div> : <form onSubmit={saveCommitment}>
+          {selected.closure && <div className="closure-summary"><h3>Recorded outcome: {selected.closure.outcome.replaceAll('_', ' ')}</h3><p>Closed {selected.closure.closedAt ? new Date(selected.closure.closedAt).toLocaleString() : 'at an unrecorded time'} · Promised date {selected.closure.originalPromisedDueDate || 'not recorded'} · Actual completion {selected.closure.actualCompletionDate || 'not applicable'}{selected.closure.delayDurationDays > 0 ? ` · ${selected.closure.delayDurationDays} days late` : ''}</p>{selected.closure.delayReason && <p><b>Delay reason:</b> {selected.closure.delayReason}</p>}{selected.closure.incompleteWorkExplanation && <p><b>Incomplete work:</b> {selected.closure.incompleteWorkExplanation}</p>}{selected.closure.cancellationReason && <p><b>Cancellation reason:</b> {selected.closure.cancellationReason}</p>}{selected.closure.lessonsLearned && <p><b>Lessons learned:</b> {selected.closure.lessonsLearned}</p>}{selected.closure.closureNotes && <p><b>Closure notes:</b> {selected.closure.closureNotes}</p>}</div>}
+          <HistoricalIntelligence result={historical} loading={historicalLoading} error={historicalError} backfill={backfill} onBackfill={() => runEmbeddingBackfill()} onRetry={ids => runEmbeddingBackfill(ids)} onInspect={item => { setHistorical(null); setSelected(fromApi(item)); }} />
+          <div className="modal-actions">{!selected.closure && <button className="primary-button" onClick={() => openClose(selected)}>Record outcome</button>}<button className="secondary-button" onClick={() => openEdit(selected)}>Edit commitment</button><button className="danger-button" onClick={() => deleteCommitment(selected)}>Delete</button></div>
+        </div> : modal === 'close' ? <form onSubmit={submitClosure}>
+          <div className="form-grid">
+            <label className="form-field">Final outcome *<select value={closureForm.outcome} onChange={event => setClosureForm({ ...closureForm, outcome: event.target.value })}><option value="fulfilled">Fulfilled</option><option value="delayed">Delayed</option><option value="partially_fulfilled">Partially fulfilled</option><option value="cancelled">Cancelled</option></select></label>
+            {closureForm.outcome !== 'cancelled' && <label className="form-field">Actual completion date{['fulfilled', 'delayed'].includes(closureForm.outcome) ? ' *' : ''}<input type="date" value={closureForm.actualCompletionDate} onChange={event => setClosureForm({ ...closureForm, actualCompletionDate: event.target.value })} /></label>}
+            {closureForm.outcome === 'delayed' && <label className="form-field form-span-2">Delay reason *<textarea value={closureForm.delayReason} onChange={event => setClosureForm({ ...closureForm, delayReason: event.target.value })} rows="3" maxLength={2000} /></label>}
+            {closureForm.outcome === 'partially_fulfilled' && <label className="form-field form-span-2">Explain the incomplete work *<textarea value={closureForm.incompleteWorkExplanation} onChange={event => setClosureForm({ ...closureForm, incompleteWorkExplanation: event.target.value })} rows="3" maxLength={2000} /></label>}
+            {closureForm.outcome === 'cancelled' && <label className="form-field form-span-2">Cancellation reason *<textarea value={closureForm.cancellationReason} onChange={event => setClosureForm({ ...closureForm, cancellationReason: event.target.value })} rows="3" maxLength={2000} /></label>}
+            <label className="form-field form-span-2">Lessons learned<textarea value={closureForm.lessonsLearned} onChange={event => setClosureForm({ ...closureForm, lessonsLearned: event.target.value })} rows="3" maxLength={2000} /></label>
+            <label className="form-field form-span-2">Closure notes<textarea value={closureForm.closureNotes} onChange={event => setClosureForm({ ...closureForm, closureNotes: event.target.value })} rows="3" maxLength={2000} /></label>
+          </div>
+          {formError && <div className="form-error" role="alert">{formError}</div>}
+          <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal('view')} disabled={saving}>Cancel</button><button type="submit" className="primary-button" disabled={saving}>{saving ? 'Recording…' : 'Record final outcome'}</button></div>
+        </form> : <form onSubmit={saveCommitment}>
           <div className="form-grid">
             <label className="form-field form-span-2">Commitment title *<input autoFocus value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="e.g. Deliver SSO integration" maxLength={150} /></label>
             <label className="form-field">Customer *<input value={form.customer} onChange={e => setForm({ ...form, customer: e.target.value })} placeholder="Customer or account name" maxLength={150} /></label>
@@ -339,7 +527,7 @@ export default function App() {
             <label className="form-field">Category<select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{['Feature', 'Integration', 'Customization', 'Delivery', 'Migration', 'Support', 'Training', 'Other'].map(x => <option key={x}>{x}</option>)}</select></label>
             <div className="form-field"><label htmlFor="commitment-owner">Owner *</label><input id="commitment-owner" value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="Responsible person" maxLength={150} /></div>
             <label className="form-field">Due date *<input type="date" value={form.due} onChange={e => setForm({ ...form, due: e.target.value })} /></label>
-            {modal === 'edit' && <label className="form-field">Lifecycle status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{Object.keys(STATUS_TO_API).map(x => <option key={x}>{x}</option>)}</select></label>}
+          {modal === 'edit' && (selected?.closure ? <div className="form-field"><span>Lifecycle status</span><strong>Final outcome is recorded and cannot be changed.</strong></div> : <label className="form-field">Lifecycle status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{Object.keys(STATUS_TO_API).filter(x => !['Fulfilled', 'Delayed', 'Partially fulfilled', 'Cancelled'].includes(x)).map(x => <option key={x}>{x}</option>)}</select></label>)}
             <label className="form-field form-span-2">Description<textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="Describe exactly what was promised, including scope or acceptance criteria." rows="4" maxLength={2000} /></label>
           </div>
           {formError && <div className="form-error" role="alert">{formError}</div>}
@@ -355,7 +543,7 @@ function Heading({ eyebrow, title, description, action }) {
 }
 
 function Overview({ commitments, onLedger, onCreate, onApprovals }) {
-  const active = commitments.filter(x => !['Fulfilled', 'Cancelled'].includes(x.status));
+  const active = commitments.filter(x => !['Fulfilled', 'Delayed', 'Partially fulfilled', 'Cancelled'].includes(x.status));
   const awaiting = commitments.filter(x => ['Needs approval', 'In review'].includes(x.status));
   const highRisk = commitments.filter(x => ['High', 'Critical'].includes(x.risk));
   const linked = commitments.filter(x => x.jira && x.jira !== 'Not linked');
@@ -390,6 +578,8 @@ function Status({ value }) {
     Rejected: 'red',
     'In progress': 'blue',
     Fulfilled: 'green',
+    Delayed: 'red',
+    'Partially fulfilled': 'blue',
     Renegotiated: 'blue',
     Cancelled: 'gray',
   };
@@ -402,6 +592,43 @@ function Risk({ value }) {
 
 function Detail({ label, value }) {
   return <div className="detail-item"><span>{label}</span><strong>{value}</strong></div>;
+}
+
+function HistoricalIntelligence({ result, loading, error, backfill, onBackfill, onRetry, onInspect }) {
+  return <section className="historical-intelligence">
+    <div className="historical-heading"><div><h3>Historical Intelligence</h3><p>Sentence Transformer cosine similarity ranks closed commitments. Scores are similarity measures, not delivery probabilities.</p></div></div>
+    {loading && <div className="historical-state" role="status"><span className="loading-spinner" />Preparing the commitment vector and scanning stored history…</div>}
+    {error && <div className="historical-state historical-error" role="alert">{error}</div>}
+    {!loading && result?.available === false && <div className="historical-state">{result.reason || 'Historical matching is currently unavailable.'}</div>}
+    {!loading && result?.available && result.matches.length === 0 && <div className="historical-state">{result.missingEmbeddingCount
+      ? `No model-ready closed history was found. ${result.missingEmbeddingCount} closed record(s) need embeddings.`
+      : 'No closed historical commitments are available yet. DealBridge will show comparable cases after managers record outcomes.'}</div>}
+    {!loading && result?.available && result.matches.map(match => {
+      const item = match.commitment;
+      const closure = item.closure || {};
+      return <article className="historical-match" key={item.id}>
+        <div className="historical-match-head"><div><strong>{item.title || 'Untitled commitment'}</strong><span>{item.customer || 'Customer not recorded'} · {item.category || 'Category not recorded'} · {displayId(item.id)}</span></div><span className="similarity-score">Cosine similarity {(match.similarity * 100).toFixed(1)}%</span></div>
+        <p className="historical-description">{item.description || 'No original description was recorded.'}</p>
+        {item.acceptanceCriteria && <p><b>Acceptance criteria:</b> {item.acceptanceCriteria}</p>}
+        {item.additionalObligations?.length > 0 && <p><b>Additional obligations:</b> {item.additionalObligations.join('; ')}</p>}
+        <div className="historical-facts"><span>Outcome: <strong>{closure.outcome?.replaceAll('_', ' ') || 'Not recorded'}</strong></span><span>Promised: <strong>{closure.originalPromisedDueDate || item.dueDate || 'Not recorded'}</strong></span><span>Completed: <strong>{closure.actualCompletionDate || 'Not recorded'}</strong></span>{closure.delayDurationDays > 0 && <span>Delay: <strong>{closure.delayDurationDays} days</strong></span>}</div>
+        {closure.delayReason && <p><b>Delay reason:</b> {closure.delayReason}</p>}
+        {closure.incompleteWorkExplanation && <p><b>Incomplete work:</b> {closure.incompleteWorkExplanation}</p>}
+        {closure.cancellationReason && <p><b>Cancellation reason:</b> {closure.cancellationReason}</p>}
+        {closure.lessonsLearned && <p><b>Lessons learned:</b> {closure.lessonsLearned}</p>}
+        {closure.closureNotes && <p><b>Closure notes:</b> {closure.closureNotes}</p>}
+        {closure.riskAssessmentAtClosure && <p className="historical-risk"><b>Historical risk at closure:</b> {closure.riskLevelAtClosure || 'Not assessed'} ({closure.riskAssessmentAtClosure.score ?? '—'}/100). Current risk assessment and historical delivery outcome are separate records.</p>}
+        <div className="historical-explanation"><b>Why it appears:</b> {match.explanation.reasons.join(' ')}{match.explanation.comparableParts.length > 0 && <span> Comparable source fields: {match.explanation.comparableParts.map(part => `${part.queryField} ↔ ${part.historicalField} (${part.sharedTerms.join(', ')})`).join('; ')}.</span>}</div>
+        {closure.riskAssessmentHistoryAtClosure?.length > 1 && <p className="historical-risk-trend"><b>Prior risk snapshots:</b> {closure.riskAssessmentHistoryAtClosure.slice(-3).map(snapshot => `${snapshot.assessedOn || 'date unavailable'}: ${snapshot.level} (${snapshot.score}/100)`).join(' · ')}</p>}
+        <button className="table-action" onClick={() => onInspect(item)}>Inspect original commitment</button>
+      </article>;
+    })}
+    <div className="backfill-controls">
+      <button className="secondary-button" onClick={() => onBackfill()} disabled={backfill.running}>{backfill.running ? 'Processing batch…' : backfill.cursor ? 'Continue embedding backfill' : 'Backfill missing embeddings'}</button>
+      {backfill.summary && <span>Last batch: {backfill.summary.embedded} embedded, {backfill.summary.alreadyCurrent} already current, {backfill.summary.failed.length} failed{backfill.summary.nextCursor ? ' · more records remain' : ' · reached end of records'}.</span>}
+      {backfill.summary?.failed?.length > 0 && <button className="table-action" onClick={() => onRetry(backfill.summary.failed.map(item => item.id))} disabled={backfill.running}>Retry failed records</button>}
+    </div>
+  </section>;
 }
 
 function Ledger({ items, query, setQuery, status, setStatus, risk, setRisk, onCreate, onView, onEdit, onDelete, deletingId }) {
@@ -608,4 +835,293 @@ function IntegrationPage({ page }) {
     settings: ['Workspace Settings', 'Manage workspace preferences, roles and governance rules.', '⚙', 'Workspace configuration'],
   }[page];
   return <><Heading eyebrow="WORKSPACE CONFIGURATION" title={config[0]} description={config[1]} /><div className="panel integration-card"><div className="integration-symbol">{config[2]}</div><div><h2>{config[3]}</h2><p>This area is part of the application shell. The Forge integration and configuration flow will be implemented in a later milestone.</p><span className="status-pill gray">Not configured</span></div><button className="secondary-button" onClick={() => window.alert('Configuration flow is planned for a later milestone.')}>Configure</button></div></>;
+}
+
+
+function ExtractionPage({
+  sourceText,
+  setSourceText,
+  extraction,
+  setExtraction,
+  extracting,
+  error,
+  onExtract,
+  onCreate,
+}) {
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [localError, setLocalError] = useState('');
+
+  useEffect(() => {
+    if (extraction) {
+      setDraft({
+        ...extraction,
+        additionalObligations: extraction.additionalObligations || [],
+        missingInformation: extraction.missingInformation || [],
+        evidence: extraction.evidence || {},
+      });
+      setLocalError('');
+    } else {
+      setDraft(null);
+    }
+  }, [extraction]);
+
+  function updateField(field, value) {
+    setDraft(current => ({ ...current, [field]: value }));
+  }
+
+  async function handleCreate() {
+    if (
+      !draft.title.trim() ||
+      !draft.customer.trim() ||
+      !draft.owner.trim() ||
+      !draft.dueDate
+    ) {
+      setLocalError(
+        'Complete the title, customer, owner and due date before saving.'
+      );
+      return;
+    }
+
+    setSaving(true);
+    setLocalError('');
+
+    try {
+      await onCreate(draft);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <Heading
+        eyebrow="AI-ASSISTED COMMITMENT CAPTURE"
+        title="Extract from Text"
+        description="Turn customer emails, proposals and meeting notes into structured commitment drafts."
+      />
+
+      <div className="panel" style={{ marginBottom: 20 }}>
+        <div className="panel-header">
+          <div>
+            <h2>Source material</h2>
+            <p>Paste the text containing the customer's promises.</p>
+          </div>
+        </div>
+
+        <textarea
+          value={sourceText}
+          onChange={event => setSourceText(event.target.value)}
+          placeholder="Paste an email, proposal or meeting notes here..."
+          rows={9}
+          maxLength={12000}
+          style={{
+            width: '100%',
+            padding: 14,
+            borderRadius: 8,
+            border: '1px solid var(--border-color, #ccc)',
+            resize: 'vertical',
+            font: 'inherit',
+          }}
+        />
+
+        <div className="modal-actions">
+          <span className="muted">
+            {sourceText.length}/12,000 characters
+          </span>
+          <button
+            className="primary-button"
+            onClick={onExtract}
+            disabled={extracting || !sourceText.trim()}
+          >
+            {extracting ? 'Extracting...' : 'Extract with AI'}
+          </button>
+        </div>
+
+        {error && (
+          <div className="form-error" role="alert">
+            {error}
+          </div>
+        )}
+      </div>
+
+      {draft && (
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Review extracted commitment</h2>
+              <p>
+                AI-generated draft. Verify every field before creating
+                the official record.
+              </p>
+            </div>
+            <span className="status-pill purple">
+              Human review required
+            </span>
+          </div>
+
+          <div className="form-grid">
+            <label className="form-field form-span-2">
+              Commitment title *
+              <input
+                value={draft.title}
+                onChange={e => updateField('title', e.target.value)}
+                maxLength={150}
+              />
+            </label>
+
+            <label className="form-field">
+              Customer *
+              <input
+                value={draft.customer}
+                onChange={e => updateField('customer', e.target.value)}
+                maxLength={150}
+              />
+            </label>
+
+            <label className="form-field">
+              Deal / opportunity
+              <input
+                value={draft.dealName}
+                onChange={e => updateField('dealName', e.target.value)}
+                maxLength={150}
+              />
+            </label>
+
+            <label className="form-field">
+              Category
+              <select
+                value={draft.category}
+                onChange={e => updateField('category', e.target.value)}
+              >
+                {[
+                  'feature',
+                  'integration',
+                  'customization',
+                  'delivery',
+                  'migration',
+                  'support',
+                  'training',
+                  'other',
+                ].map(category => (
+                  <option key={category} value={category}>
+                    {category.charAt(0).toUpperCase() + category.slice(1)}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="form-field">
+              Owner *
+              <input
+                value={draft.owner}
+                onChange={e => updateField('owner', e.target.value)}
+                placeholder="Enter responsible person"
+                maxLength={150}
+              />
+            </label>
+
+            <label className="form-field">
+              Due date *
+              <input
+                type="date"
+                value={draft.dueDate}
+                onChange={e => updateField('dueDate', e.target.value)}
+              />
+            </label>
+
+            <label className="form-field form-span-2">
+              Description
+              <textarea
+                rows={3}
+                value={draft.description}
+                onChange={e => updateField('description', e.target.value)}
+              />
+            </label>
+
+            <label className="form-field form-span-2">
+              Acceptance criteria
+              <textarea
+                rows={3}
+                value={draft.acceptanceCriteria}
+                onChange={e =>
+                  updateField('acceptanceCriteria', e.target.value)
+                }
+                placeholder="Requirements that define successful delivery"
+              />
+            </label>
+
+            <label className="form-field form-span-2">
+              Additional obligations
+              <textarea
+                rows={3}
+                value={draft.additionalObligations.join('\n')}
+                onChange={e =>
+                  updateField(
+                    'additionalObligations',
+                    e.target.value.split('\n').filter(Boolean)
+                  )
+                }
+                placeholder="One obligation per line"
+              />
+            </label>
+          </div>
+
+          <div className="panel" style={{ marginTop: 20 }}>
+            <h3>Extraction quality and evidence</h3>
+            <p>
+              Confidence: {Math.round((draft.confidence || 0) * 100)}%
+            </p>
+
+            {draft.missingInformation.length > 0 && (
+              <>
+                <strong>Missing or ambiguous information</strong>
+                <ul>
+                  {draft.missingInformation.map((item, index) => (
+                    <li key={index}>{item}</li>
+                  ))}
+                </ul>
+              </>
+            )}
+
+            <strong>Source evidence</strong>
+            {Object.entries(draft.evidence || {}).map(([field, value]) =>
+              value ? (
+                <p key={field}>
+                  <strong>{field}:</strong> {value}
+                </p>
+              ) : null
+            )}
+          </div>
+
+          {localError && (
+            <div className="form-error" role="alert">
+              {localError}
+            </div>
+          )}
+
+          <div className="modal-actions">
+            <button
+            className="secondary-button"
+            onClick={() => {
+              setDraft(null);
+              setExtraction(null);
+            }}
+            disabled={saving}
+          >
+            Discard draft 
+          </button>
+
+            <button
+              className="primary-button"
+              onClick={handleCreate}
+              disabled={saving}
+            >
+              {saving ? 'Creating...' : 'Confirm and Create Commitment'}
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }

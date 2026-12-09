@@ -1,9 +1,14 @@
 
 export const ENGINE_VERSION = '0.1.0';
 
-const CLOSED_STATUSES = new Set(['fulfilled', 'cancelled']);
+const CLOSED_STATUSES = new Set([
+  'fulfilled',
+  'delayed',
+  'partially_fulfilled',
+  'cancelled',
+]);
 const NO_DELIVERY_RULE_STATUSES = new Set([
-  'fulfilled', 'cancelled', 'rejected',
+  'fulfilled', 'delayed', 'partially_fulfilled', 'cancelled', 'rejected',
 ]);
 const UNAPPROVED_STATUSES = new Set(['pending', 'under_review']);
 

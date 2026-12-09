@@ -11,8 +11,10 @@ Then open http://127.0.0.1:8000/docs to try it in the browser.
 
 from datetime import date
 from typing import List, Optional
+import os
+import secrets
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, ConfigDict
 
 from risk_engine import ENGINE_VERSION, assess
@@ -82,8 +84,31 @@ def health():
 
 
 @app.post("/assess", response_model=Assessment)
-def assess_commitment(commitment: CommitmentIn):
+def assess_commitment(
+    commitment: CommitmentIn,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+):
     """Return an explained risk assessment for one commitment."""
+
+    expected_api_key = os.getenv("DEALBRIDGE_API_KEY")
+
+    # Fail closed if the API key hasn't been configured.
+    if not expected_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Intelligence service authentication is not configured."
+        )
+
+    # Reject missing or incorrect API keys.
+    if (
+        not x_api_key
+        or not secrets.compare_digest(x_api_key, expected_api_key)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key."
+        )
+
     data = commitment.model_dump()
 
     as_of = None
@@ -91,6 +116,9 @@ def assess_commitment(commitment: CommitmentIn):
         try:
             as_of = date.fromisoformat(data["asOf"])
         except ValueError:
-            raise HTTPException(status_code=422, detail="asOf must use the YYYY-MM-DD format.")
+            raise HTTPException(
+                status_code=422,
+                detail="asOf must use the YYYY-MM-DD format."
+            )
 
     return assess(data, today=as_of)
