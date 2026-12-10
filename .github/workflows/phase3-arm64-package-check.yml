@@ -30,8 +30,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
-      PHASE3_CANDIDATE_DIR: ${{ runner.temp }}/phase3-arm64-package/function
-      PHASE3_REPORT_PATH: ${{ runner.temp }}/phase3-arm64-package-report.json
+      PHASE3_CANDIDATE_DIR: ${{ github.workspace }}/.phase3-arm64-package/function
+      PHASE3_REPORT_PATH: ${{ github.workspace }}/.phase3-arm64-package-report.json
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
