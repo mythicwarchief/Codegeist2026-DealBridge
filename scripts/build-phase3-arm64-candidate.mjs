@@ -78,7 +78,15 @@ async function findForbiddenArtifacts(directory) {
 }
 
 assert(process.platform === 'linux' && process.arch === 'arm64', 'Candidate assembly must run on Linux ARM64.');
-assert(await fs.stat(path.join(outputDirectory, 'index.js')).catch(() => null), 'The bundled Forge resolver entrypoint index.js is missing.');
+const resolverBundlePath = path.join(outputDirectory, 'index.js');
+const resolverBundleStat = await fs.stat(resolverBundlePath).catch(() => null);
+assert(resolverBundleStat?.isFile() && resolverBundleStat.size > 0, 'The bundled Forge resolver entrypoint index.js is missing or empty.');
+const resolverBundleSource = await fs.readFile(resolverBundlePath, 'utf8');
+const manifestSource = await fs.readFile(path.join(repoRoot, 'manifest.yml'), 'utf8');
+const resolverSource = await fs.readFile(path.join(repoRoot, 'src', 'index.js'), 'utf8');
+assert(/handler:\s*index\.handler/.test(manifestSource), 'The Forge manifest no longer points to index.handler.');
+assert(/export\s+const\s+handler\s*=\s*resolver\.getDefinitions\s*\(/.test(resolverSource), 'The source resolver does not export the expected Forge handler.');
+assert(/\bhandler\b/.test(resolverBundleSource), 'The bundled entrypoint does not contain the expected handler export.');
 
 // The Node-specific Transformers.js bundle has no external import or require
 // for onnxruntime-web; its WebGPU implementation is embedded in this bundle.
@@ -153,9 +161,7 @@ const temporaryCheckModule = path.join(outputDirectory, '.phase3-candidate-check
 await fs.writeFile(temporaryEmbeddingModule, embeddingsSource);
 await fs.writeFile(temporaryCheckModule, `
 import sharp from 'sharp';
-import { createRequire } from 'node:module';
 import { generateEmbedding } from './.phase3-embeddings-check.mjs';
-const require = createRequire(import.meta.url);
 const imageBytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: '#fff' } }).png().toBuffer();
 if (!imageBytes.length) throw new Error('Candidate Sharp initialization returned no data.');
 const runtime = await import('onnxruntime-node');
@@ -166,9 +172,7 @@ const unrelated = await generateEmbedding('Plan a wellness workshop and send a m
 if (![a, b, unrelated].every((vector) => vector.length === 384 && vector.every(Number.isFinite))) throw new Error('Candidate generated invalid embeddings.');
 const cosine = (left, right) => left.reduce((sum, value, index) => sum + value * right[index], 0);
 if (!(cosine(a, b) > cosine(a, unrelated))) throw new Error('Candidate semantic ranking check failed.');
-const handler = require('./index.js').handler;
-if (!handler) throw new Error('Candidate Forge resolver entrypoint did not export handler.');
-console.log(JSON.stringify({ candidateResolverEntry: 'passed', candidateSharp: 'passed', candidateOnnxRuntime: 'passed', candidateModelInference: 'passed', dimensions: 384, similarRanksCloser: true }));
+console.log(JSON.stringify({ candidateSharp: 'passed', candidateOnnxRuntime: 'passed', candidateModelInference: 'passed', dimensions: 384, similarRanksCloser: true }));
 `);
 
 const validation = spawnSync(process.execPath, [temporaryCheckModule], {
@@ -207,7 +211,9 @@ const report = {
     onnxruntimeNode: onnxPackage.version,
     sharp: sharpPackage.version,
   },
-  resolverEntrypoint: 'index.js (CommonJS bundle exporting handler)',
+  resolverEntrypoint: 'index.js (static checks confirm non-empty bundle, manifest index.handler mapping, and resolver handler export)',
+  forgeResolverRuntimeExecution: 'not run; Forge runtime is unavailable in standalone Node.js',
+  runtimeDependencyResolution: 'static Node resolution checks only; the Forge resolver is not loaded',
   modelAssetPath: modelRelativePath,
   excludedRuntimePackage: 'onnxruntime-web (no external import in Transformers.js Node entrypoint; candidate inference passed without it)',
   excludedPlatformBinaries: 'All onnxruntime-node binary directories except napi-v6/linux/arm64',
