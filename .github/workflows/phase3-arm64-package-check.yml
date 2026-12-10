@@ -1,0 +1,94 @@
+name: Phase 3 ARM64 packaging check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/phase3-arm64-package-check.yml'
+      - 'manifest.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/**'
+      - 'scripts/phase3-arm64-verify.mjs'
+      - 'scripts/build-phase3-arm64-candidate.mjs'
+  pull_request:
+    paths:
+      - '.github/workflows/phase3-arm64-package-check.yml'
+      - 'manifest.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/**'
+      - 'scripts/phase3-arm64-verify.mjs'
+      - 'scripts/build-phase3-arm64-candidate.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-package:
+    name: Build and inspect Linux ARM64 candidate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      PHASE3_CANDIDATE_DIR: ${{ runner.temp }}/phase3-arm64-package/function
+      PHASE3_REPORT_PATH: ${{ runner.temp }}/phase3-arm64-package-report.json
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Verify native ARM64 runner
+        run: |
+          node --input-type=module -e "if (process.platform !== 'linux' || process.arch !== 'arm64') { throw new Error('Expected Linux ARM64, got ' + process.platform + '/' + process.arch); } console.log(JSON.stringify({platform:process.platform, arch:process.arch, node:process.version}));"
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build the existing Custom UI resource
+        env:
+          GENERATE_SOURCEMAP: 'false'
+        run: |
+          npm ci --prefix static/hello-world
+          npm run build --prefix static/hello-world
+
+      - name: Verify native modules and genuine model inference
+        run: node scripts/phase3-arm64-verify.mjs
+
+      - name: Run Phase 1 to 3 tests
+        run: npm test
+
+      - name: Validate Forge manifest and app
+        env:
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: npm exec --yes --package=@forge/cli@16.1.0 -- forge lint
+
+      - name: Keep production dependencies only
+        run: npm prune --omit=dev
+
+      - name: Bundle resolver entrypoint
+        run: |
+          mkdir -p "$PHASE3_CANDIDATE_DIR"
+          npm exec --yes --package=esbuild@0.27.2 -- esbuild src/index.js --bundle --platform=node --target=node24 --format=cjs --packages=external --outfile="$PHASE3_CANDIDATE_DIR/index.js"
+
+      - name: Assemble and validate manual package candidate
+        run: node scripts/build-phase3-arm64-candidate.mjs
+
+      - name: Upload manual package candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: dealbridge-phase3-forge-manual-arm64-candidate
+          path: |
+            ${{ runner.temp }}/phase3-arm64-package
+            ${{ runner.temp }}/phase3-arm64-package-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enforce Forge app size limit
+        run: |
+          node --input-type=module -e "import fs from 'node:fs'; const report=JSON.parse(fs.readFileSync(process.env.PHASE3_REPORT_PATH,'utf8')); if (!report.withinForge100MB) { throw new Error('Measured app payload exceeds the 100 MB Forge app limit: ' + report.measuredAppPayloadBytes + ' bytes'); } console.log('Measured app payload is within the Forge app size limit.');"
