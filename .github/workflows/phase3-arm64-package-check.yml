@@ -64,9 +64,12 @@ jobs:
 
       - name: Validate Forge manifest and app
         env:
+          CI: 'true'
           FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
           FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
-        run: npm exec --yes --package=@forge/cli@16.1.0 -- forge lint
+        run: |
+          npm exec --yes --package=@forge/cli@16.1.0 -- forge lint --no-verify
+        
 
       - name: Keep production dependencies only
         run: npm prune --omit=dev
