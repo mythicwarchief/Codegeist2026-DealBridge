@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ const outputDirectory = path.resolve(process.env.PHASE3_CANDIDATE_DIR || path.jo
 const artifactRoot = path.dirname(outputDirectory);
 const reportPath = path.resolve(process.env.PHASE3_REPORT_PATH || path.join(repoRoot, 'phase3-arm64-package-report.json'));
 const modelRelativePath = path.join('src', 'intelligence', 'models');
+const manifestSchemaRelativePath = path.join('out', 'schema');
 const onnxRoot = path.join(outputDirectory, 'node_modules', 'onnxruntime-node');
 const onnxBinRoot = path.join(onnxRoot, 'bin');
 const onnxArm64Directory = path.join(onnxBinRoot, 'napi-v6', 'linux', 'arm64');
@@ -36,6 +38,166 @@ async function directoryBytes(directory) {
     }
   }
   return { bytes, files };
+}
+
+/**
+ * Remove only metadata files that the approved audit identified as unused at
+ * runtime. This operates on the copied candidate, never the installed source
+ * dependencies, and records every byte removed for the final size report.
+ */
+async function removeApprovedDependencyMetadata(candidateNodeModules) {
+  const approvedDeclarationPackages = [
+    path.join(candidateNodeModules, '@types', 'node'),
+    path.join(candidateNodeModules, '@forge', 'manifest'),
+    path.join(candidateNodeModules, '@huggingface', 'transformers'),
+  ];
+  const result = {
+    sourceMapFiles: 0,
+    sourceMapBytes: 0,
+    declarationFiles: 0,
+    declarationBytes: 0,
+    declarationBytesByPackage: {},
+  };
+
+  async function visit(directory) {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const absolutePath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await visit(absolutePath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+
+      const isSourceMap = entry.name.endsWith('.map');
+      const declarationPackageIndex = approvedDeclarationPackages.findIndex((packagePath, packageIndex) => {
+        const relativeToPackage = path.relative(packagePath, absolutePath);
+        const isChild = relativeToPackage !== '' &&
+          !relativeToPackage.startsWith(`..${path.sep}`) &&
+          relativeToPackage !== '..';
+        const isTransformersTypeFile = packageIndex !== 2 || relativeToPackage.split(path.sep)[0] === 'types';
+        return isChild && isTransformersTypeFile && !relativeToPackage.split(path.sep).includes('node_modules');
+      });
+      const isApprovedDeclaration = entry.name.endsWith('.d.ts') && declarationPackageIndex >= 0;
+      if (!isSourceMap && !isApprovedDeclaration) continue;
+
+      const sizeBytes = (await fs.stat(absolutePath)).size;
+      if (isSourceMap) {
+        result.sourceMapFiles += 1;
+        result.sourceMapBytes += sizeBytes;
+      } else {
+        const packageName = ['@types/node', '@forge/manifest', '@huggingface/transformers'][declarationPackageIndex];
+        result.declarationFiles += 1;
+        result.declarationBytes += sizeBytes;
+        result.declarationBytesByPackage[packageName] =
+          (result.declarationBytesByPackage[packageName] || 0) + sizeBytes;
+      }
+      await fs.rm(absolutePath);
+    }
+  }
+
+  await visit(candidateNodeModules);
+  return result;
+}
+
+/**
+ * Compare JavaScript runtime files in the installed dependency tree with the
+ * assembled candidate. Only the already-audited onnxruntime-web package is
+ * excluded from this comparison; metadata pruning must remove no JS files.
+ */
+async function listRuntimeJavaScriptFiles(directory, relativeRoot = directory) {
+  const files = new Map();
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const absolutePath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      await listRuntimeJavaScriptFiles(absolutePath, relativeRoot).then((nested) => {
+        for (const [relativePath, sizeBytes] of nested) files.set(relativePath, sizeBytes);
+      });
+    } else if (entry.isFile() && /\.(?:cjs|js|mjs)$/.test(entry.name)) {
+      const relativePath = path.relative(relativeRoot, absolutePath).split(path.sep).join('/');
+      if (relativePath.split('/').includes('onnxruntime-web')) continue;
+      files.set(relativePath, (await fs.stat(absolutePath)).size);
+    }
+  }
+  return files;
+}
+
+async function listPackageJsonFiles(directory, relativeRoot = directory) {
+  const files = new Map();
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const absolutePath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await listPackageJsonFiles(absolutePath, relativeRoot);
+      for (const [relativePath, sizeBytes] of nested) files.set(relativePath, sizeBytes);
+    } else if (entry.isFile() && entry.name === 'package.json') {
+      const relativePath = path.relative(relativeRoot, absolutePath).split(path.sep).join('/');
+      if (relativePath.split('/').includes('onnxruntime-web')) continue;
+      files.set(relativePath, (await fs.stat(absolutePath)).size);
+    }
+  }
+  return files;
+}
+
+async function assertRuntimeJavaScriptPreserved(sourceNodeModules, candidateNodeModules) {
+  const sourceFiles = await listRuntimeJavaScriptFiles(sourceNodeModules);
+  const candidateFiles = await listRuntimeJavaScriptFiles(candidateNodeModules);
+  const sourcePackageJsonFiles = await listPackageJsonFiles(sourceNodeModules);
+  const candidatePackageJsonFiles = await listPackageJsonFiles(candidateNodeModules);
+  const missingFiles = [...sourceFiles.keys()].filter((relativePath) => !candidateFiles.has(relativePath));
+  const changedFiles = [...sourceFiles].filter(([relativePath, sizeBytes]) =>
+    candidateFiles.has(relativePath) && candidateFiles.get(relativePath) !== sizeBytes,
+  );
+  const missingPackageJson = [...sourcePackageJsonFiles.keys()].filter((relativePath) =>
+    !candidatePackageJsonFiles.has(relativePath),
+  );
+  const changedPackageJson = [...sourcePackageJsonFiles].filter(([relativePath, sizeBytes]) =>
+    candidatePackageJsonFiles.has(relativePath) && candidatePackageJsonFiles.get(relativePath) !== sizeBytes,
+  );
+  assert(
+    missingFiles.length === 0 && changedFiles.length === 0 &&
+      missingPackageJson.length === 0 && changedPackageJson.length === 0,
+    `Candidate dependency files changed unexpectedly. Missing runtime JavaScript: ${missingFiles.join(', ')}; changed runtime JavaScript: ${changedFiles.map(([file]) => file).join(', ')}; missing package.json: ${missingPackageJson.join(', ')}; changed package.json: ${changedPackageJson.map(([file]) => file).join(', ')}`,
+  );
+  return {
+    sourceFiles: sourceFiles.size,
+    candidateFiles: candidateFiles.size,
+    removedFiles: 0,
+    packageJsonFilesPreserved: sourcePackageJsonFiles.size,
+  };
+}
+
+async function assertCopiedFileIsUnchanged(sourcePath, candidatePath, message) {
+  const [sourceStat, candidateStat] = await Promise.all([
+    fs.stat(sourcePath).catch(() => null),
+    fs.stat(candidatePath).catch(() => null),
+  ]);
+  assert(sourceStat?.isFile() && candidateStat?.isFile(), message);
+  assert(sourceStat.size === candidateStat.size, `${message} (file size changed)`);
+  const [sourceBytes, candidateBytes] = await Promise.all([
+    fs.readFile(sourcePath),
+    fs.readFile(candidatePath),
+  ]);
+  assert(sourceBytes.equals(candidateBytes), `${message} (file contents changed)`);
+}
+
+async function directoryFingerprint(directory) {
+  const digest = createHash('sha256');
+  let files = 0;
+  async function visit(current) {
+    const entries = await fs.readdir(current, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const absolutePath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await visit(absolutePath);
+      } else if (entry.isFile()) {
+        digest.update(path.relative(directory, absolutePath).split(path.sep).join('/'));
+        digest.update(await fs.readFile(absolutePath));
+        files += 1;
+      }
+    }
+  }
+  await visit(directory);
+  return { files, sha256: digest.digest('hex') };
 }
 
 async function removeOtherOnnxPlatforms() {
@@ -144,13 +306,72 @@ for (const moduleName of requiredModules) {
 }
 assert(missingModules.length === 0, `Missing required runtime modules: ${missingModules.join(', ')}`);
 
+const candidateNodeModules = path.join(outputDirectory, 'node_modules');
+const sourceNodeModules = path.join(repoRoot, 'node_modules');
+const metadataPruning = await removeApprovedDependencyMetadata(candidateNodeModules);
+const runtimeJavaScriptPreservation = await assertRuntimeJavaScriptPreserved(sourceNodeModules, candidateNodeModules);
+
+// The Forge manifest package uses these JSON schemas at runtime. Declaration
+// files are removed from the candidate, but the schemas and package metadata
+// must remain byte-for-byte intact.
+const requiredForgeSchemaFiles = [
+  'manifest-schema.json',
+  'basic-manifest-schema.json',
+  'display-conditions-schema.json',
+];
+for (const schemaName of requiredForgeSchemaFiles) {
+  await assertCopiedFileIsUnchanged(
+    path.join(repoRoot, 'node_modules', '@forge', 'manifest', manifestSchemaRelativePath, schemaName),
+    path.join(candidateNodeModules, '@forge', 'manifest', manifestSchemaRelativePath, schemaName),
+    `Required Forge manifest schema is missing or changed: ${schemaName}`,
+  );
+}
+for (const packageName of ['@types/node', '@forge/manifest', '@huggingface/transformers']) {
+  await assertCopiedFileIsUnchanged(
+    path.join(sourceNodeModules, packageName, 'package.json'),
+    path.join(candidateNodeModules, packageName, 'package.json'),
+    `Required package.json is missing or changed for ${packageName}`,
+  );
+}
+const unresolvedAfterMetadataPruning = requiredModules.filter((moduleName) => {
+  try {
+    candidateRequire.resolve(moduleName);
+    return false;
+  } catch {
+    return true;
+  }
+});
+assert(
+  unresolvedAfterMetadataPruning.length === 0,
+  `Runtime modules became unresolved after candidate metadata pruning: ${unresolvedAfterMetadataPruning.join(', ')}`,
+);
+
 const sharpFiles = [
   path.join(outputDirectory, 'node_modules', '@img', 'sharp-linux-arm64'),
   path.join(outputDirectory, 'node_modules', '@img', 'sharp-libvips-linux-arm64'),
 ];
 for (const sharpFile of sharpFiles) {
-  assert(await fs.stat(sharpFile).catch(() => null), `Required Linux ARM64 Sharp package is missing: ${sharpFile}`);
+  const stat = await fs.stat(sharpFile).catch(() => null);
+  assert(stat?.isDirectory(), `Required Linux ARM64 Sharp package is missing: ${sharpFile}`);
+  assert((await directoryBytes(sharpFile)).bytes > 0, `Required Linux ARM64 Sharp package is empty: ${sharpFile}`);
 }
+for (const nativeFile of [
+  path.join(onnxArm64Directory, 'onnxruntime_binding.node'),
+  path.join(onnxArm64Directory, 'libonnxruntime.so.1'),
+]) {
+  assert(await fs.stat(nativeFile).catch(() => null), `Required Linux ARM64 ONNX Runtime file is missing: ${nativeFile}`);
+}
+
+const sourceModelAssets = await directoryBytes(path.join(repoRoot, modelRelativePath));
+const candidateModelAssets = await directoryBytes(path.join(outputDirectory, modelRelativePath));
+const sourceModelFingerprint = await directoryFingerprint(path.join(repoRoot, modelRelativePath));
+const candidateModelFingerprint = await directoryFingerprint(path.join(outputDirectory, modelRelativePath));
+assert(
+  sourceModelAssets.bytes === candidateModelAssets.bytes &&
+    sourceModelAssets.files === candidateModelAssets.files &&
+    sourceModelFingerprint.sha256 === candidateModelFingerprint.sha256,
+  'The candidate model and tokenizer assets do not exactly match the checked-in source assets.',
+);
 
 // Run the existing embedding implementation from the candidate directory so
 // its normal process.cwd()-relative asset path and candidate node_modules are
@@ -218,6 +439,10 @@ const report = {
   excludedRuntimePackage: 'onnxruntime-web (no external import in Transformers.js Node entrypoint; candidate inference passed without it)',
   excludedPlatformBinaries: 'All onnxruntime-node binary directories except napi-v6/linux/arm64',
   unresolvedDirectRuntimeModules: missingModules,
+  unresolvedModulesAfterMetadataPruning: unresolvedAfterMetadataPruning,
+  runtimeJavaScriptPreservation,
+  requiredForgeSchemaFiles,
+  metadataPruning,
   forbiddenArtifacts: forbiddenArtifacts,
   modelAssetBytes: modelAssets.bytes,
   sharpNativeBytes: sharpNative,
