@@ -16,6 +16,10 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function comparePaths(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 async function inventory(directory) {
   const files = [];
   const symbolicLinks = [];
@@ -23,7 +27,7 @@ async function inventory(directory) {
 
   async function visit(current) {
     const entries = await fs.readdir(current, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
+    entries.sort((left, right) => comparePaths(left.name, right.name));
     for (const entry of entries) {
       const absolutePath = path.join(current, entry.name);
       const relativePath = path.relative(directory, absolutePath).split(path.sep).join('/');
@@ -52,7 +56,7 @@ async function directoryFingerprint(directory) {
   const digest = createHash('sha256');
   async function visit(current) {
     const entries = await fs.readdir(current, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
+    entries.sort((left, right) => comparePaths(left.name, right.name));
     for (const entry of entries) {
       const absolutePath = path.join(current, entry.name);
       if (entry.isDirectory()) {
@@ -80,7 +84,7 @@ async function verifyDirectory(label, directory, expected, reportFileCount, repo
     if (comparison.modifiedLinks.length) details.push(`modified symbolic links: ${comparison.modifiedLinks.join(', ')}`);
     if (comparison.actual.fileCount !== expected.fileCount) details.push(`file count expected ${expected.fileCount}, found ${comparison.actual.fileCount}`);
     if (comparison.actual.bytes !== expected.bytes) details.push(`bytes expected ${expected.bytes}, found ${comparison.actual.bytes}`);
-    throw new Error(`${label} integrity mismatch — ${details.join('; ')}`);
+    throw new Error(`${label} integrity mismatch: ${details.join('; ')}`);
   }
   assert(comparison.actual.fileCount === reportFileCount, `${label} file count differs from candidate report: expected ${reportFileCount}, found ${comparison.actual.fileCount}.`);
   assert(comparison.actual.bytes === reportBytes, `${label} byte count differs from candidate report: expected ${reportBytes}, found ${comparison.actual.bytes}.`);
