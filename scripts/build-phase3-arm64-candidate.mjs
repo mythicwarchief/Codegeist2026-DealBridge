@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { normalizeNpmBinLaunchers } from './phase3-artifact-integrity.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outputDirectory = path.resolve(process.env.PHASE3_CANDIDATE_DIR || path.join(repoRoot, 'phase3-arm64-package', 'function'));
@@ -323,10 +324,15 @@ const externalWebRuntimeImport = /(?:\bfrom\s*|\bimport\s*\(|\brequire\s*\()\s*[
 assert(!externalWebRuntimeImport.test(nodeEntrySource), 'Transformers.js Node entrypoint has an external ONNX Runtime Web import; refusing to prune it.');
 
 await fs.mkdir(outputDirectory, { recursive: true });
+const sourceNodeModules = path.join(repoRoot, 'node_modules');
 await fs.cp(path.join(repoRoot, 'node_modules'), path.join(outputDirectory, 'node_modules'), {
   recursive: true,
   filter: (sourcePath) => !sourcePath.split(path.sep).includes('onnxruntime-web'),
 });
+const normalizedNpmBinLaunchers = await normalizeNpmBinLaunchers(
+  path.join(outputDirectory, 'node_modules'),
+  sourceNodeModules,
+);
 await fs.cp(path.join(repoRoot, modelRelativePath), path.join(outputDirectory, modelRelativePath), { recursive: true });
 const uiResourcePath = path.join(repoRoot, 'static', 'hello-world', 'build');
 assert(await fs.stat(uiResourcePath).catch(() => null), 'The existing Custom UI resource must be built before candidate assembly.');
@@ -373,7 +379,6 @@ for (const moduleName of requiredModules) {
 assert(missingModules.length === 0, `Missing required runtime modules: ${missingModules.join(', ')}`);
 
 const candidateNodeModules = path.join(outputDirectory, 'node_modules');
-const sourceNodeModules = path.join(repoRoot, 'node_modules');
 const metadataPruning = await removeApprovedDependencyMetadata(candidateNodeModules);
 const runtimeJavaScriptPreservation = await assertRuntimeJavaScriptPreserved(sourceNodeModules, candidateNodeModules);
 
@@ -487,6 +492,13 @@ const measuredAppPayloadFiles = candidateFiles.files + uiResource.files + 1;
 const functionIntegrity = await directoryIntegrity(outputDirectory);
 const uiIntegrity = await directoryIntegrity(artifactUiResourcePath);
 assert(
+  functionIntegrity.symbolicLinks.length === 0 && uiIntegrity.symbolicLinks.length === 0,
+  `Normalize all package symlinks before integrity generation; remaining: ${[
+    ...functionIntegrity.symbolicLinks.map((link) => `function/${link.path}`),
+    ...uiIntegrity.symbolicLinks.map((link) => `resources/main/${link.path}`),
+  ].join(', ')}`,
+);
+assert(
   functionIntegrity.fileCount === candidateFiles.files && functionIntegrity.bytes === candidateFiles.bytes,
   'Function integrity inventory does not match the measured function candidate.',
 );
@@ -543,6 +555,7 @@ const report = {
   unresolvedDirectRuntimeModules: missingModules,
   unresolvedModulesAfterMetadataPruning: unresolvedAfterMetadataPruning,
   runtimeJavaScriptPreservation,
+  normalizedNpmBinLaunchers,
   requiredForgeSchemaFiles,
   metadataPruning,
   forbiddenArtifacts: forbiddenArtifacts,

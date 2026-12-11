@@ -39,6 +39,64 @@ export async function createFileManifest(directory) {
   return { fileCount: files.length, bytes, files, symbolicLinks };
 }
 
+/**
+ * Turn the two npm-generated CLI links into portable executable launchers.
+ * GitHub's artifact ZIP stores these paths as ordinary files and drops their
+ * Unix symlink metadata. The shims preserve the original package entry points
+ * while making the staged and restored trees have the same file types.
+ */
+export async function normalizeNpmBinLaunchers(candidateNodeModules, sourceNodeModules) {
+  const launchers = [
+    { command: 'semver', packageName: 'semver', moduleKind: 'commonjs' },
+    { command: 'yaml', packageName: 'yaml', moduleKind: 'module' },
+  ];
+  const normalized = [];
+
+  for (const launcher of launchers) {
+    const packageRoot = path.join(candidateNodeModules, launcher.packageName);
+    const packageMetadata = JSON.parse(await fs.readFile(path.join(packageRoot, 'package.json'), 'utf8'));
+    const binEntry = typeof packageMetadata.bin === 'string'
+      ? packageMetadata.bin
+      : packageMetadata.bin?.[launcher.command];
+    if (!binEntry) throw new Error(`Package ${launcher.packageName} does not declare its ${launcher.command} CLI entry.`);
+
+    const entryRelativeToPackage = path.normalize(binEntry);
+    if (path.isAbsolute(entryRelativeToPackage) || entryRelativeToPackage.split(path.sep).includes('..')) {
+      throw new Error(`Package ${launcher.packageName} has an unsafe CLI target: ${binEntry}`);
+    }
+    const candidateTarget = path.resolve(packageRoot, entryRelativeToPackage);
+    const targetStat = await fs.stat(candidateTarget).catch(() => null);
+    if (!targetStat?.isFile()) throw new Error(`CLI target is missing for ${launcher.command}: ${candidateTarget}`);
+
+    const launcherPath = path.join(candidateNodeModules, '.bin', launcher.command);
+    const launcherStat = await fs.lstat(launcherPath).catch(() => null);
+    if (!launcherStat) throw new Error(`Expected npm CLI launcher is missing: node_modules/.bin/${launcher.command}`);
+
+    if (launcherStat.isSymbolicLink()) {
+      const actualTarget = await fs.realpath(launcherPath);
+      const expectedSourceTarget = await fs.realpath(path.join(sourceNodeModules, launcher.packageName, entryRelativeToPackage));
+      const expectedCandidateTarget = await fs.realpath(candidateTarget);
+      if (actualTarget !== expectedSourceTarget && actualTarget !== expectedCandidateTarget) {
+        throw new Error(`Unexpected target for node_modules/.bin/${launcher.command}: ${await fs.readlink(launcherPath)}`);
+      }
+      await fs.rm(launcherPath);
+    } else if (!launcherStat.isFile()) {
+      throw new Error(`Unsupported npm CLI launcher type: node_modules/.bin/${launcher.command}`);
+    }
+
+    const relativeTarget = path.relative(path.join(candidateNodeModules, '.bin'), candidateTarget).split(path.sep).join('/');
+    const moduleSpecifier = relativeTarget;
+    const source = launcher.moduleKind === 'module'
+      ? `#!/usr/bin/env node\nimport(${JSON.stringify(moduleSpecifier)}).catch((error) => { console.error(error); process.exitCode = 1; });\n`
+      : `#!/usr/bin/env node\nrequire(${JSON.stringify(moduleSpecifier)});\n`;
+    await fs.writeFile(launcherPath, source, { mode: 0o755 });
+    await fs.chmod(launcherPath, 0o755);
+    normalized.push(`node_modules/.bin/${launcher.command}`);
+  }
+
+  return normalized;
+}
+
 /** Return exact path-level differences without treating totals as proof. */
 export async function compareDirectoryToManifest(directory, expected) {
   const actual = await createFileManifest(directory);
