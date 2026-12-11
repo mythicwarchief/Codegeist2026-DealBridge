@@ -1,7 +1,9 @@
+
 name: Phase 3 ARM64 packaging check
 
 on:
   workflow_dispatch:
+
   push:
     paths:
       - '.github/workflows/phase3-arm64-package-check.yml'
@@ -11,6 +13,10 @@ on:
       - 'src/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
+      - 'scripts/verify-phase3-arm64-artifact.mjs'
+      - 'scripts/phase3-artifact-integrity.mjs'
+      - 'scripts/phase3-artifact-integrity.test.mjs'
+
   pull_request:
     paths:
       - '.github/workflows/phase3-arm64-package-check.yml'
@@ -20,6 +26,9 @@ on:
       - 'src/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
+      - 'scripts/verify-phase3-arm64-artifact.mjs'
+      - 'scripts/phase3-artifact-integrity.mjs'
+      - 'scripts/phase3-artifact-integrity.test.mjs'
 
 permissions:
   contents: read
@@ -29,9 +38,12 @@ jobs:
     name: Build and inspect Linux ARM64 candidate
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+
     env:
       PHASE3_CANDIDATE_DIR: ${{ github.workspace }}/phase3-arm64-package/function
       PHASE3_REPORT_PATH: ${{ github.workspace }}/phase3-arm64-package-report.json
+      PHASE3_INTEGRITY_PATH: ${{ github.workspace }}/phase3-arm64-package-integrity.json
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -62,16 +74,8 @@ jobs:
       - name: Run Phase 1 to 3 tests
         run: npm test
 
-      - name: Validate Forge manifest and app
-        env:
-          CI: 'true'
-          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
-          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
-        run: |
-          npm exec --yes --package=@forge/cli@16.1.0 -- forge settings set usage-analytics false
-          npm exec --yes --package=@forge/cli@16.1.0 -- forge lint --non-interactive
-
-        
+      - name: Run artifact integrity unit tests
+        run: node --test scripts/phase3-artifact-integrity.test.mjs
 
       - name: Keep production dependencies only
         run: npm prune --omit=dev
@@ -84,16 +88,122 @@ jobs:
       - name: Assemble and validate manual package candidate
         run: node scripts/build-phase3-arm64-candidate.mjs
 
+      - name: Verify candidate integrity manifest
+        run: node scripts/verify-phase3-arm64-artifact.mjs
+
+      - name: Inspect candidate for secrets before upload
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const root = path.resolve('phase3-arm64-package');
+          const expectedRootEntries = new Set([
+            'function',
+            'resources'
+          ]);
+          const forbiddenNames = new Set([
+            '.env',
+            '.npmrc',
+            '.pypirc',
+            'id_rsa',
+            'id_ed25519',
+            'id_dsa',
+            'credentials.json',
+            'credential.json',
+            'service-account.json',
+            'private.key',
+            'private.pem'
+          ]);
+          const forbiddenPathPatterns = [
+            /(^|\/)\.git(\/|$)/i,
+            /(^|\/)\.ssh(\/|$)/i,
+            /(^|\/)\.aws(\/|$)/i,
+            /(^|\/)\.env(?:\.[^/]*)?$/i,
+            /\.(?:pem|key)$/i
+          ];
+          const secretContentPatterns = [
+            /-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----/,
+            /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+            /\bgh[pousr]_[A-Za-z0-9]{30,}\b/,
+            /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+            /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/,
+            /\bATATT3[A-Za-z0-9]{20,}\b/
+          ];
+          const findings = [];
+          let hiddenFileCount = 0;
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const fullPath = path.join(dir, entry.name);
+              const relative = path.relative(root, fullPath).replaceAll(path.sep, '/');
+              const segments = relative.split('/');
+              if (segments.some(segment => segment.startsWith('.'))) hiddenFileCount += entry.isFile() ? 1 : 0;
+
+              if (forbiddenNames.has(entry.name.toLowerCase()) || forbiddenPathPatterns.some(pattern => pattern.test(relative))) {
+                findings.push(relative);
+              }
+
+              if (entry.isDirectory()) {
+                walk(fullPath);
+              } else if (entry.isFile()) {
+                const stat = fs.statSync(fullPath);
+                if (stat.size > 8 * 1024 * 1024) continue;
+                const content = fs.readFileSync(fullPath);
+                if (content.includes(0)) continue;
+                const text = content.toString('utf8');
+                if (secretContentPatterns.some(pattern => pattern.test(text))) findings.push(`${relative} (secret-like content)`);
+              }
+            }
+          }
+
+          if (!fs.existsSync(root)) {
+            throw new Error('Candidate directory does not exist.');
+          }
+
+          const unexpectedRootEntries = fs.readdirSync(root).filter(entry => !expectedRootEntries.has(entry));
+          const missingRootEntries = [...expectedRootEntries].filter(entry => !fs.existsSync(path.join(root, entry)));
+          if (unexpectedRootEntries.length || missingRootEntries.length) {
+            throw new Error(`Unexpected candidate staging layout. Unexpected: ${unexpectedRootEntries.join(', ')}; missing: ${missingRootEntries.join(', ')}`);
+          }
+          const uiResourceEntries = fs.readdirSync(path.join(root, 'resources'));
+          if (uiResourceEntries.length !== 1 || uiResourceEntries[0] !== 'main') {
+            throw new Error(`Unexpected Custom UI resource layout: ${uiResourceEntries.join(', ')}`);
+          }
+
+          walk(root);
+
+          if (findings.length) {
+            throw new Error(
+              'Potential secrets or sensitive files found:\n' +
+              findings.join('\n')
+            );
+          }
+
+          console.log(`Candidate secret-file inspection passed; inspected ${hiddenFileCount} hidden files in the staged function/UI tree.`);
+          NODE
+
+      - name: Validate Forge manifest and assembled package
+        env:
+          CI: 'true'
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          npm exec --yes --package=@forge/cli@16.1.0 -- forge settings set usage-analytics false
+          npm exec --yes --package=@forge/cli@16.1.0 -- forge lint --non-interactive
+
+      - name: Enforce Forge app size limit
+        run: |
+          node --input-type=module -e "import fs from 'node:fs'; const report=JSON.parse(fs.readFileSync(process.env.PHASE3_REPORT_PATH,'utf8')); if (!report.withinForge100MB || report.measuredAppPayloadBytes >= 100000000) { throw new Error('Measured app payload exceeds the 100,000,000-byte Forge app limit: ' + report.measuredAppPayloadBytes + ' bytes'); } console.log('Measured app payload: ' + report.measuredAppPayloadBytes + ' bytes'); console.log('Measured application payload is within the Forge app size limit.');"
+
       - name: Upload manual package candidate
         uses: actions/upload-artifact@v4
         with:
           name: dealbridge-phase3-forge-manual-arm64-candidate
           path: |
-            ${{ github.workspace }}/phase3-arm64-package
+            ${{ github.workspace }}/phase3-arm64-package/
             ${{ github.workspace }}/phase3-arm64-package-report.json
+            ${{ github.workspace }}/phase3-arm64-package-integrity.json
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-
-      - name: Enforce Forge app size limit
-        run: |
-          node --input-type=module -e "import fs from 'node:fs'; const report=JSON.parse(fs.readFileSync(process.env.PHASE3_REPORT_PATH,'utf8')); if (!report.withinForge100MB) { throw new Error('Measured app payload exceeds the 100 MB Forge app limit: ' + report.measuredAppPayloadBytes + ' bytes'); } console.log('Measured app payload is within the Forge app size limit.');"

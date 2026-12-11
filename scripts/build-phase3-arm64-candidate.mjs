@@ -1,21 +1,34 @@
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const outputDirectory = path.resolve(process.env.PHASE3_CANDIDATE_DIR || path.join(tmpdir(), 'dealbridge-phase3-arm64-package', 'function'));
+const outputDirectory = path.resolve(process.env.PHASE3_CANDIDATE_DIR || path.join(repoRoot, 'phase3-arm64-package', 'function'));
 const artifactRoot = path.dirname(outputDirectory);
 const reportPath = path.resolve(process.env.PHASE3_REPORT_PATH || path.join(repoRoot, 'phase3-arm64-package-report.json'));
+const integrityManifestPath = path.resolve(process.env.PHASE3_INTEGRITY_PATH || path.join(repoRoot, 'phase3-arm64-package-integrity.json'));
+assert(
+  reportPath === path.join(repoRoot, 'phase3-arm64-package-report.json'),
+  'The candidate report must be stored at the repository root, outside the measured Forge application payload.',
+);
+assert(
+  integrityManifestPath === path.join(repoRoot, 'phase3-arm64-package-integrity.json'),
+  'The candidate integrity manifest must be stored at the repository root, outside the measured Forge application payload.',
+);
 const modelRelativePath = path.join('src', 'intelligence', 'models');
 const manifestSchemaRelativePath = path.join('out', 'schema');
 const onnxRoot = path.join(outputDirectory, 'node_modules', 'onnxruntime-node');
 const onnxBinRoot = path.join(onnxRoot, 'bin');
 const onnxArm64Directory = path.join(onnxBinRoot, 'napi-v6', 'linux', 'arm64');
 const transformersNodeEntry = path.join(repoRoot, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.node.mjs');
+
+function comparePaths(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -184,7 +197,7 @@ async function directoryFingerprint(directory) {
   let files = 0;
   async function visit(current) {
     const entries = await fs.readdir(current, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
+    entries.sort((left, right) => comparePaths(left.name, right.name));
     for (const entry of entries) {
       const absolutePath = path.join(current, entry.name);
       if (entry.isDirectory()) {
@@ -198,6 +211,49 @@ async function directoryFingerprint(directory) {
   }
   await visit(directory);
   return { files, sha256: digest.digest('hex') };
+}
+
+/**
+ * Record every regular file and symbolic link in a package directory. The
+ * resulting manifest lets a developer prove that the downloaded Actions
+ * artifact is byte-for-byte the candidate that passed ARM64 validation.
+ */
+async function directoryIntegrity(directory) {
+  const files = [];
+  const symbolicLinks = [];
+  let bytes = 0;
+
+  async function visit(current) {
+    const entries = await fs.readdir(current, { withFileTypes: true });
+    entries.sort((left, right) => comparePaths(left.name, right.name));
+
+    for (const entry of entries) {
+      const absolutePath = path.join(current, entry.name);
+      const relativePath = path.relative(directory, absolutePath).split(path.sep).join('/');
+
+      if (entry.isDirectory()) {
+        await visit(absolutePath);
+      } else if (entry.isSymbolicLink()) {
+        symbolicLinks.push({ path: relativePath, target: await fs.readlink(absolutePath) });
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(absolutePath);
+        const hash = createHash('sha256');
+        await new Promise((resolve, reject) => {
+          const stream = createReadStream(absolutePath);
+          stream.on('data', (chunk) => hash.update(chunk));
+          stream.on('error', reject);
+          stream.on('end', resolve);
+        });
+        files.push({ path: relativePath, sizeBytes: stat.size, sha256: hash.digest('hex') });
+        bytes += stat.size;
+      }
+    }
+  }
+
+  await visit(directory);
+  files.sort((left, right) => comparePaths(left.path, right.path));
+  symbolicLinks.sort((left, right) => comparePaths(left.path, right.path));
+  return { fileCount: files.length, bytes, files, symbolicLinks };
 }
 
 async function removeOtherOnnxPlatforms() {
@@ -240,6 +296,10 @@ async function findForbiddenArtifacts(directory) {
 }
 
 assert(process.platform === 'linux' && process.arch === 'arm64', 'Candidate assembly must run on Linux ARM64.');
+assert(
+  path.relative(repoRoot, outputDirectory).split(path.sep).join('/') === 'phase3-arm64-package/function',
+  'Candidate output must use the Forge manifest function package path: phase3-arm64-package/function.',
+);
 const resolverBundlePath = path.join(outputDirectory, 'index.js');
 const resolverBundleStat = await fs.stat(resolverBundlePath).catch(() => null);
 assert(resolverBundleStat?.isFile() && resolverBundleStat.size > 0, 'The bundled Forge resolver entrypoint index.js is missing or empty.');
@@ -247,6 +307,10 @@ const resolverBundleSource = await fs.readFile(resolverBundlePath, 'utf8');
 const manifestSource = await fs.readFile(path.join(repoRoot, 'manifest.yml'), 'utf8');
 const resolverSource = await fs.readFile(path.join(repoRoot, 'src', 'index.js'), 'utf8');
 assert(/handler:\s*index\.handler/.test(manifestSource), 'The Forge manifest no longer points to index.handler.');
+assert(/bundler:\s*manual@2026/.test(manifestSource), 'The Forge manifest must use manual@2026 packaging.');
+assert(/path:\s*phase3-arm64-package\/function/.test(manifestSource), 'The manifest function path does not match the validated candidate.');
+assert(/path:\s*phase3-arm64-package\/resources\/main/.test(manifestSource), 'The manifest Custom UI path does not match the validated candidate.');
+assert(/memoryMB:\s*512/.test(manifestSource), 'The initial hosted model runtime allocation must be 512 MB.');
 assert(/export\s+const\s+handler\s*=\s*resolver\.getDefinitions\s*\(/.test(resolverSource), 'The source resolver does not export the expected Forge handler.');
 assert(/\bhandler\b/.test(resolverBundleSource), 'The bundled entrypoint does not contain the expected handler export.');
 
@@ -268,6 +332,8 @@ const uiResourcePath = path.join(repoRoot, 'static', 'hello-world', 'build');
 assert(await fs.stat(uiResourcePath).catch(() => null), 'The existing Custom UI resource must be built before candidate assembly.');
 const artifactUiResourcePath = path.join(artifactRoot, 'resources', 'main');
 await fs.cp(uiResourcePath, artifactUiResourcePath, { recursive: true });
+const uiEntryPoint = path.join(artifactUiResourcePath, 'index.html');
+assert((await fs.stat(uiEntryPoint).catch(() => null))?.isFile(), 'The candidate Custom UI resource is missing index.html.');
 
 const runtimePackage = {
   name: 'dealbridge-forge-manual-arm64-candidate',
@@ -418,6 +484,42 @@ const uiResource = await directoryBytes(artifactUiResourcePath);
 const manifestBytes = (await fs.stat(path.join(repoRoot, 'manifest.yml'))).size;
 const measuredAppPayloadBytes = candidateFiles.bytes + uiResource.bytes + manifestBytes;
 const measuredAppPayloadFiles = candidateFiles.files + uiResource.files + 1;
+const functionIntegrity = await directoryIntegrity(outputDirectory);
+const uiIntegrity = await directoryIntegrity(artifactUiResourcePath);
+assert(
+  functionIntegrity.fileCount === candidateFiles.files && functionIntegrity.bytes === candidateFiles.bytes,
+  'Function integrity inventory does not match the measured function candidate.',
+);
+assert(
+  uiIntegrity.fileCount === uiResource.files && uiIntegrity.bytes === uiResource.bytes,
+  'Custom UI integrity inventory does not match the measured UI resource.',
+);
+const integrityManifest = {
+  schemaVersion: 1,
+  directories: {
+    function: {
+      root: 'phase3-arm64-package/function',
+      ...functionIntegrity,
+      hiddenFiles: functionIntegrity.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))),
+      hiddenSymbolicLinks: functionIntegrity.symbolicLinks.filter((link) => link.path.split('/').some((segment) => segment.startsWith('.'))),
+    },
+    ui: {
+      root: 'phase3-arm64-package/resources/main',
+      ...uiIntegrity,
+      hiddenFiles: uiIntegrity.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))),
+      hiddenSymbolicLinks: uiIntegrity.symbolicLinks.filter((link) => link.path.split('/').some((segment) => segment.startsWith('.'))),
+    },
+  },
+  model: {
+    relativePath: modelRelativePath.split(path.sep).join('/'),
+    fileCount: candidateModelAssets.files,
+    bytes: candidateModelAssets.bytes,
+    treeSha256: candidateModelFingerprint.sha256,
+  },
+};
+const integrityManifestText = `${JSON.stringify(integrityManifest, null, 2)}\n`;
+await fs.writeFile(integrityManifestPath, integrityManifestText);
+const integrityManifestSha256 = createHash('sha256').update(integrityManifestText).digest('hex');
 const transformersPackage = JSON.parse(await fs.readFile(path.join(outputDirectory, 'node_modules', '@huggingface', 'transformers', 'package.json'), 'utf8'));
 const onnxPackage = JSON.parse(await fs.readFile(path.join(outputDirectory, 'node_modules', 'onnxruntime-node', 'package.json'), 'utf8'));
 const sharpPackage = JSON.parse(await fs.readFile(path.join(outputDirectory, 'node_modules', 'sharp', 'package.json'), 'utf8'));
@@ -451,10 +553,13 @@ const report = {
   functionCandidateBytes: candidateFiles.bytes,
   functionCandidateFiles: candidateFiles.files,
   uiResourceBytes: uiResource.bytes,
+  uiResourceFiles: uiResource.files,
   manifestBytes,
   measuredAppPayloadBytes,
   measuredAppPayloadFiles,
   withinForge100MB: measuredAppPayloadBytes <= 100_000_000,
+  integrityManifest: { file: path.basename(integrityManifestPath), bytes: Buffer.byteLength(integrityManifestText), sha256: integrityManifestSha256 },
+  modelAssetTreeSha256: candidateModelFingerprint.sha256,
   sizeMeasurementNote: 'Measured filesystem payload: manual function directory + built UI resource + unchanged manifest; excludes Forge archive metadata and is not a Forge-produced package size.',
   candidatePath: outputDirectory,
   artifactRoot,

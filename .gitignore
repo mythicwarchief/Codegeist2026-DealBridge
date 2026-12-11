@@ -5,6 +5,9 @@ node_modules/
 # Build outputs
 build/
 dist/
+phase3-arm64-package/
+phase3-arm64-package-report.json
+phase3-arm64-package-integrity.json
 
 # Environment variables and secrets
 .env

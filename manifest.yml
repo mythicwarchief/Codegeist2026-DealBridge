@@ -18,7 +18,8 @@ modules:
 
 resources:
   - key: main
-    path: static/hello-world/build
+    path: phase3-arm64-package/resources/main
+    bundler: manual@2026
 
 permissions:
   scopes:
@@ -26,12 +27,12 @@ permissions:
 
 app:
   package:
-    extraFiles:
-      - src/intelligence/models/**/*
+    bundler: manual@2026
+    path: phase3-arm64-package/function
 
   runtime:
     name: nodejs24.x
-    memoryMB: 256
+    memoryMB: 512
     architecture: arm64
 
   id: ari:cloud:ecosystem::app/69e2bc80-7e8f-4701-a6ab-87bd27fd1abd
