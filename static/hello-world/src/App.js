@@ -120,6 +120,9 @@ const navigation = [
   { id: 'extraction', label: 'Extract from Text', group: 'WORKSPACE', icon: '✦' },
   { id: 'approvals', label: 'Approval Queue', group: 'GOVERNANCE', icon: '✓' },
   { id: 'risks', label: 'Risk Monitor', group: 'GOVERNANCE', icon: '◈' },
+  // PHASE 4 / P4.0: read-only training data export (manager only, enforced on
+  // the server by the exportTrainingData resolver).
+  { id: 'training', label: 'Training Export', group: 'GOVERNANCE', icon: '⇩' },
   { id: 'connections', label: 'Jira Connections', group: 'INTEGRATIONS', icon: '↗' },
   { id: 'evidence', label: 'Confluence Evidence', group: 'INTEGRATIONS', icon: '▧' },
 ];
@@ -150,6 +153,16 @@ export default function App() {
   const [historicalError, setHistoricalError] = useState('');
   const [backfill, setBackfill] = useState({ cursor: null, running: false, summary: null });
   const [closureForm, setClosureForm] = useState(emptyClosureForm);
+  // PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT.
+  // `rows` holds the exported JSONL rows for the download button only. They are
+  // never rendered, so no record detail is shown on screen.
+  const [training, setTraining] = useState({
+    status: 'idle',
+    progress: '',
+    report: null,
+    error: '',
+    rows: [],
+  });
   async function loadCommitments() {
     setLoading(true);
     setPageError('');
@@ -440,6 +453,114 @@ async function handleCreateFromExtraction(draft) {
   }
 }
 
+// PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT.
+//
+// The resolver authorizes every call (Jira site administrator) and returns one
+// bounded batch per call. This loop only accumulates counters and JSONL rows; it
+// never writes to storage. Caps keep browser memory bounded on large sites.
+async function runTrainingExport() {
+  setTraining({
+    status: 'running',
+    progress: 'Verifying Jira administrator permission with Forge…',
+    report: null,
+    error: '',
+    rows: [],
+  });
+
+  const generatedAt = new Date().toISOString();
+  const rows = [];
+  const totals = {};
+  const MAX_PAGES = 200;
+  const MAX_ROWS = 10000;
+  let cursor = null;
+  let done = false;
+  let pages = 0;
+  let calls = 0;
+  let datasetVersion = '';
+
+  try {
+    while (!done && calls < MAX_PAGES) {
+      calls += 1;
+      const result = await invoke('exportTrainingData', {
+        cursor,
+        pageSize: 50,
+        maxPages: 5,
+        includeRecords: true,
+        generatedAt,
+      });
+
+      pages += Number(result?.pagesScanned) || 0;
+      datasetVersion = result?.datasetVersion || datasetVersion;
+
+      // Sum the readiness counters. `pagesScanned`, `exportedRecordCount` and
+      // the derived prevalence are excluded because they are not counters.
+      for (const [key, value] of Object.entries(result || {})) {
+        if (typeof value !== 'number') continue;
+        if (key === 'pagesScanned' || key === 'exportedRecordCount') continue;
+        totals[key] = (totals[key] || 0) + value;
+      }
+
+      for (const row of result?.records || []) rows.push(row);
+
+      cursor = result?.nextCursor ?? null;
+      done = Boolean(result?.done) || !cursor;
+
+      setTraining(current => ({
+        ...current,
+        progress: `${pages} page(s) scanned · ${totals.eligibleForBinaryClassification || 0} usable closure(s) · ${rows.length} row(s) collected…`,
+      }));
+
+      if (!done && rows.length >= MAX_ROWS) {
+        setTraining(current => ({
+          ...current,
+          progress: `${pages} page(s) scanned · stopped at the ${MAX_ROWS}-row browser limit.`,
+        }));
+        break;
+      }
+    }
+
+    const eligible = totals.eligibleForBinaryClassification || 0;
+    const report = {
+      ...totals,
+      datasetVersion: datasetVersion || 'dealbridge-training-dataset-v1',
+      generatedAt,
+      complete: done,
+      pagesScanned: pages,
+      exportedRecordCount: rows.length,
+      lateDeliveryPrevalence: eligible ? (totals.labelledLate || 0) / eligible : null,
+    };
+
+    setTraining({ status: 'complete', progress: '', report, error: '', rows });
+    setNotice(
+      `Training data scan complete: ${eligible} usable closure(s) in ${rows.length} row(s). No model was trained.`
+    );
+  } catch (error) {
+    setTraining({
+      status: 'error',
+      progress: '',
+      report: null,
+      error: error?.message || 'Unable to run the training data export.',
+      rows: [],
+    });
+  }
+}
+
+function downloadTrainingDataset() {
+  if (!training.rows.length) return;
+
+  const jsonl = `${training.rows.map(row => JSON.stringify(row)).join('\n')}\n`;
+  const blob = new Blob([jsonl], { type: 'application/x-ndjson' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `dealbridge-training-dataset-${(training.report?.generatedAt || new Date().toISOString()).slice(0, 10)}.jsonl`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  setNotice(`${training.rows.length} anonymised training row(s) downloaded. No model was trained.`);
+}
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">D</div><div><div className="brand-name">DealBridge</div><div className="brand-caption">COMMITMENT GOVERNANCE</div></div></div>
@@ -481,6 +602,13 @@ async function handleCreateFromExtraction(draft) {
             />
           )}
           {['connections', 'evidence', 'settings'].includes(page) && <IntegrationPage page={page} />}
+          {page === 'training' && (
+            <TrainingExportPage
+              state={training}
+              onRun={runTrainingExport}
+              onDownload={downloadTrainingDataset}
+            />
+          )}
         </>}
       </div>
     </main>
@@ -826,6 +954,71 @@ function Risks({ items, onReassess, reassessingId }) {
       </div>
     </>
   );
+}
+
+// PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT PAGE.
+//
+// This page only reports historical-closure counts and downloads the anonymised
+// JSONL. No model is trained, no probability is shown and nothing is written to
+// Forge storage. Server-side authorization is the real access control.
+function TrainingExportPage({ state, onRun, onDownload }) {
+  const report = state.report;
+  const running = state.status === 'running';
+
+  return <>
+    <Heading
+      eyebrow="PREDICTIVE DELAY MODELLING · P4.0"
+      title="Training data export"
+      description="Read-only, manager-only export of closed commitments for offline model training. Nothing is trained or written here."
+    />
+    <div className="notice-banner"><div className="notice-icon">⇩</div><div><strong>No model is trained by this page</strong><span>It only counts and exports historical closures so the product owner can decide whether the dataset is sufficient.</span></div></div>
+    <div className="dashboard-grid">
+      <section className="panel">
+        <div className="panel-header"><div><h2>Run the readiness scan</h2><p>Reads every commitment and its authoritative closure audit event. Jira site administrators only.</p></div></div>
+        <div className="backfill-controls">
+          <button className="primary-button" onClick={onRun} disabled={running}>{running ? 'Scanning…' : 'Scan training dataset'}</button>
+          <button className="secondary-button" onClick={onDownload} disabled={running || !state.rows.length}>Download JSONL</button>
+        </div>
+        {state.progress && <p className="table-meta">{state.progress}</p>}
+        {state.error && <div className="form-error" role="alert">{state.error}</div>}
+      </section>
+      <section className="panel">
+        <div className="panel-header"><div><h2>Approved label policy</h2><p>Fixed before any model exists.</p></div></div>
+        <div className="detail-grid">
+          <Detail label="Target" value="Late delivery (binary)" />
+          <Detail label="Positive label" value="delayDurationDays > 0" />
+          <Detail label="Included outcomes" value="Fulfilled, delayed" />
+          <Detail label="Excluded outcomes" value="Cancelled, partially fulfilled" />
+          <Detail label="Feature timing" value="Creation-time fields only" />
+          <Detail label="Identity" value="Salted hash; no customer or owner names" />
+        </div>
+      </section>
+    </div>
+    {report && <section className="panel">
+      <div className="panel-header"><div><h2>Dataset readiness report</h2><p>{report.generatedAt}{report.complete ? '' : ' · partial scan'}</p></div></div>
+      <div className="detail-grid">
+        <Detail label="Total commitments scanned" value={report.totalCommitmentsScanned ?? 0} />
+        <Detail label="Closed commitments" value={report.totalClosedCommitments ?? 0} />
+        <Detail label="Complete closures" value={report.completeClosures ?? 0} />
+        <Detail label="Usable for the binary label" value={report.eligibleForBinaryClassification ?? 0} />
+        <Detail label="Labelled late" value={report.labelledLate ?? 0} />
+        <Detail label="Labelled on time" value={report.labelledOnTime ?? 0} />
+        <Detail label="Late-delivery prevalence" value={report.lateDeliveryPrevalence == null ? 'Not computable (no usable rows)' : `${(report.lateDeliveryPrevalence * 100).toFixed(1)}%`} />
+        <Detail label="Cancelled excluded" value={report.cancelledExcluded ?? 0} />
+        <Detail label="Partially fulfilled excluded" value={report.partiallyFulfilledExcluded ?? 0} />
+        <Detail label="Excluded: incomplete or invalid closure" value={report.excludedIncompleteOrInvalid ?? 0} />
+        <Detail label="Missing promised due date" value={report.missingPromisedDueDate ?? 0} />
+        <Detail label="Invalid/missing actual completion" value={report.invalidOrMissingActualCompletionDate ?? 0} />
+        <Detail label="Inconsistent delay duration" value={report.inconsistentDelayDuration ?? 0} />
+        <Detail label="Missing creation date" value={report.missingCreationDate ?? 0} />
+        <Detail label="Final status without audit event" value={report.finalStatusWithoutAuditEvent ?? 0} />
+        <Detail label="Still open (scanned)" value={report.unclosedRecordsScanned ?? 0} />
+        <Detail label="Dataset version" value={report.datasetVersion || '—'} />
+        <Detail label="Rows exported" value={report.exportedRecordCount ?? 0} />
+      </div>
+      <div className="bottom-note"><span className="note-check">i</span><span><strong>Limitations</strong> Advisory thresholds only: no model has been trained and no performance metric is implied. Edits made after creation are not versioned, so features reflect the stored record, and permanently deleted commitments are absent.</span></div>
+    </section>}
+  </>;
 }
 
 function IntegrationPage({ page }) {

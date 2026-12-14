@@ -24,6 +24,11 @@ resources:
 permissions:
   scopes:
     - storage:app
+    # Phase 4 / P4.0: the training-data export resolver confirms that the
+    # invoking user holds Jira's global ADMINISTER permission by calling
+    # GET /rest/api/3/mypermissions. That read-only call needs this scope.
+    # Adding a scope requires `forge install --upgrade` for the app.
+    - read:jira-work
 
 app:
   package:

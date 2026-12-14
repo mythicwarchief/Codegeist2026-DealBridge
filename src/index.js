@@ -1,4 +1,5 @@
 import Resolver from '@forge/resolver';
+import { asUser, route } from '@forge/api';
 import { kvs, Sort } from '@forge/kvs';
 import { randomUUID } from 'crypto';
 import { assess } from './riskEngine';
@@ -11,6 +12,18 @@ import {
 } from './intelligence/history';
 import { rankHistoricalCommitments } from './intelligence/similarity';
 import { backfillCommitmentEmbeddings } from './intelligence/backfill';
+import {
+  DEFAULT_EXPORT_PAGE_SIZE,
+  DEFAULT_MAX_PAGES_PER_CALL,
+  MAX_EXPORT_PAGE_SIZE,
+  MAX_PAGES_PER_CALL,
+  addCounters,
+  authorizeTrainingExport,
+  buildReadinessReport,
+  collectTrainingPage,
+  createEmptyCounters,
+  normalizeGeneratedAt,
+} from './intelligence/trainingData';
 
 const resolver = new Resolver();
 const commitments = kvs.entity('commitment');
@@ -397,6 +410,97 @@ resolver.define('backfillEmbeddings', async (req) => {
     batchSize: 5,
     ascendingSort: Sort.ASC,
   });
+});
+
+// PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT
+//
+// Authorization is enforced here on the server for every invocation. The UI
+// button is only a convenience; hiding it would not protect this resolver.
+// We ask Jira, as the invoking user, whether that user holds the global
+// ADMINISTER (site administrator) permission. Any error or unexpected response
+// refuses the request (fail closed).
+async function callerIsJiraAdministrator() {
+  const response = await asUser().requestJira(
+    route`/rest/api/3/mypermissions?permissions=ADMINISTER`
+  );
+  if (!response.ok) {
+    throw new Error(`Jira permission check returned HTTP ${response.status}.`);
+  }
+  const body = await response.json();
+  const decision = body?.permissions?.ADMINISTER?.havePermission;
+  return decision === true;
+}
+
+function clampExportInteger(value, fallback, maximum) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(Math.trunc(parsed), 1), maximum);
+}
+
+resolver.define('exportTrainingData', async (req) => {
+  await authorizeTrainingExport({
+    context: req?.context,
+    checkGlobalAdmin: callerIsJiraAdministrator,
+  });
+
+  const payload = getPayload(req);
+  const pageSize = clampExportInteger(
+    payload.pageSize,
+    DEFAULT_EXPORT_PAGE_SIZE,
+    MAX_EXPORT_PAGE_SIZE
+  );
+  const maxPages = clampExportInteger(
+    payload.maxPages,
+    DEFAULT_MAX_PAGES_PER_CALL,
+    MAX_PAGES_PER_CALL
+  );
+  const includeRecords = payload.includeRecords !== false;
+  const generatedAt = normalizeGeneratedAt(payload.generatedAt);
+
+  let cursor = payload.cursor ?? null;
+  if (cursor !== null && typeof cursor !== 'string') {
+    throw new Error('Invalid training export cursor.');
+  }
+
+  let counters = createEmptyCounters();
+  const records = [];
+  let pagesScanned = 0;
+  let done = false;
+
+  // Each call processes a bounded number of pages so memory and execution
+  // time stay small. The caller passes nextCursor back until done is true.
+  while (pagesScanned < maxPages) {
+    const page = await collectTrainingPage({
+      commitmentStore: commitments,
+      auditEventStore: auditEvents,
+      cursor,
+      pageSize,
+      sortDirection: Sort.ASC,
+      includeRecords,
+    });
+
+    counters = addCounters(counters, page.counters);
+    for (const record of page.records) records.push(record);
+
+    pagesScanned += 1;
+    cursor = page.nextCursor;
+    if (!cursor) {
+      done = true;
+      break;
+    }
+  }
+
+  return {
+    ...buildReadinessReport({
+      counters,
+      generatedAt,
+      pagesScanned,
+      complete: done,
+      recordCount: records.length,
+    }),
+    nextCursor: done ? null : cursor,
+    records,
+  };
 });
 
 // DELETE COMMITMENT
