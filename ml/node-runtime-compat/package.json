@@ -1,0 +1,18 @@
+{
+  "name": "dealbridge-onnx-node-runtime-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated Node.js 24 compatibility-test workspace for P4.1e DealBridge ONNX Runtime checks. Not part of the Forge app or its production bundle.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test native-architecture.test.mjs",
+    "verify": "node verify.mjs",
+    "verify:linux-arm64": "node verify.mjs --require-platform linux --require-arch arm64"
+  },
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "dependencies": {
+    "onnxruntime-node": "1.24.3"
+  }
+}

@@ -1,0 +1,31 @@
+# Offline/build-time Python dependencies for the P4.1 ML pipeline.
+# This file is never packaged into the Forge app and must not be added to
+# package.json. No dependency is installed by the Python code itself.
+
+# Runtime dependencies for deterministic preprocessing, metrics and models.
+# (scipy and joblib are scikit-learn dependencies, pinned for reproducibility.)
+numpy==2.5.3
+scipy==1.18.1
+scikit-learn==1.9.0
+joblib==1.6.0
+
+# Optional XGBoost model family (lazy import in dealbridge_ml.models).
+# The base local interpreter does not contain xgboost; the audited pin below is
+# present only in the isolated ONNX export environment described further down.
+xgboost==3.4.1
+
+# ONNX export stack for P4.1d. These packages exist only in the isolated
+# ml/.venv-onnx environment (Python 3.13) and are NOT installed in the base
+# interpreter. The export code fails with an explicit dependency error instead
+# of installing anything. Pins were audited against onnxruntime 1.24.3, which
+# embeds ONNX 1.20.1 (IR 13); ONNX >= 1.23 emits IR 14 and is therefore rejected
+# by dealbridge_ml.export.
+onnx==1.20.1
+onnxruntime==1.24.3
+skl2onnx==1.21.0
+onnxmltools==1.17.0
+protobuf==6.33.6
+ml_dtypes==0.5.4
+
+# Test dependency. Kept out of package.json and the Forge bundle.
+pytest==9.1.1

@@ -1,0 +1,99 @@
+name: P4.1e ONNX Runtime Node ARM64 compatibility
+
+on:
+  workflow_dispatch:
+
+  push:
+    paths:
+      - '.github/workflows/p41e-onnx-node-arm64.yml'
+      - 'ml/node-runtime-compat/**'
+      - 'ml/tools/**'
+      - 'ml/tests/**'
+      - 'ml/tests/test_onnx_node_compat.py'
+      - 'ml/tests/test_export.py'
+      - 'ml/dealbridge_ml/**'
+      - 'ml/dealbridge_ml/export.py'
+      - 'ml/dealbridge_ml/models.py'
+      - 'ml/dealbridge_ml/preprocess.py'
+      - 'ml/requirements.txt'
+
+  pull_request:
+    paths:
+      - '.github/workflows/p41e-onnx-node-arm64.yml'
+      - 'ml/node-runtime-compat/**'
+      - 'ml/tools/**'
+      - 'ml/tests/**'
+      - 'ml/tests/test_onnx_node_compat.py'
+      - 'ml/tests/test_export.py'
+      - 'ml/dealbridge_ml/**'
+      - 'ml/dealbridge_ml/export.py'
+      - 'ml/dealbridge_ml/models.py'
+      - 'ml/dealbridge_ml/preprocess.py'
+      - 'ml/requirements.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  onnx-node-arm64:
+    name: Node.js ONNX Runtime 1.24.3 parity on Linux ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ml/node-runtime-compat/package-lock.json
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify Linux ARM64 runner and tool versions
+        run: |
+          node --input-type=module -e "if (process.platform !== 'linux' || process.arch !== 'arm64') { throw new Error('Expected Linux ARM64, got ' + process.platform + '/' + process.arch); } if (!process.versions.node.startsWith('24.')) { throw new Error('Expected Node.js 24, got ' + process.version); } console.log(JSON.stringify({platform:process.platform, arch:process.arch, node:process.version}));"
+          python --version
+          python -c "import sys; assert sys.version_info[:2] == (3, 13), sys.version"
+
+      - name: Install pinned offline Python export stack
+        run: python -m pip install --disable-pip-version-check -r ml/requirements.txt
+
+      - name: Run Linux ARM64 Node ONNX Runtime compatibility validation
+        env:
+          ML_COMPAT_PYTHON: python
+        run: |
+          bash ml/tools/validate_onnx_node_arm64.sh \
+            --report-file "${RUNNER_TEMP}/p41e-onnx-node-arm64-report.json"
+
+      - name: Run P4.1 Python test suite on ARM64
+        run: python -m pytest -p no:cacheprovider ml/tests -q
+
+      - name: Confirm no model artifacts were left in the workspace
+        run: |
+          git status --porcelain
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "error: workspace is not clean after compatibility validation." >&2
+            exit 1
+          fi
+          leftovers="$(find ml \( -name node_modules -o -name '.venv*' \) -prune -o \( -name '*.onnx' -o -path 'ml/runs' \) -print)"
+          if [ -n "${leftovers}" ]; then
+            echo "error: generated ONNX artifacts or ml/runs were left behind:" >&2
+            echo "${leftovers}" >&2
+            exit 1
+          fi
+
+      - name: Upload ARM64 compatibility report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dealbridge-p41e-onnx-node-arm64-report
+          path: ${{ runner.temp }}/p41e-onnx-node-arm64-report.json
+          if-no-files-found: warn
+          retention-days: 14
