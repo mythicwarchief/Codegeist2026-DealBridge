@@ -11,6 +11,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'src/**'
+      - 'static/hello-world/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
       - 'scripts/verify-phase3-arm64-artifact.mjs'
@@ -24,6 +25,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'src/**'
+      - 'static/hello-world/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
       - 'scripts/verify-phase3-arm64-artifact.mjs'
@@ -46,10 +48,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -197,7 +199,7 @@ jobs:
           node --input-type=module -e "import fs from 'node:fs'; const report=JSON.parse(fs.readFileSync(process.env.PHASE3_REPORT_PATH,'utf8')); if (!report.withinForge100MB || report.measuredAppPayloadBytes >= 100000000) { throw new Error('Measured app payload exceeds the 100,000,000-byte Forge app limit: ' + report.measuredAppPayloadBytes + ' bytes'); } console.log('Measured app payload: ' + report.measuredAppPayloadBytes + ' bytes'); console.log('Measured application payload is within the Forge app size limit.');"
 
       - name: Upload manual package candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dealbridge-phase3-forge-manual-arm64-candidate
           path: |

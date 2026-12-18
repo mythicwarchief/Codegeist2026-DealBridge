@@ -19,6 +19,24 @@ const API_TO_STATUS = Object.fromEntries(
   Object.entries(STATUS_TO_API).map(([label, value]) => [value, label])
 );
 
+const APPROVAL_DECISION_LABELS = {
+  approve: 'Approve',
+  reject: 'Reject',
+  return_to_review: 'Return to review',
+};
+
+// Only these status changes remain available through the ordinary edit form.
+// Approval-controlled changes are handled by the dedicated approval action
+// and enforced again on the server by updateCommitment.
+const EDITABLE_STATUS_OPTIONS = {
+  'Needs approval': ['Needs approval'],
+  'In review': ['In review'],
+  Approved: ['Approved', 'In progress', 'Renegotiated'],
+  Rejected: ['Rejected'],
+  'In progress': ['In progress', 'Renegotiated'],
+  Renegotiated: ['Renegotiated', 'In progress'],
+};
+
 const RISK_TO_API = {
   Unassessed: 'unassessed',
   Low: 'low',
@@ -89,6 +107,7 @@ function fromApi(record) {
     risk: API_TO_RISK[record.riskLevel] || 'Unassessed',
     riskAssessment: record.riskAssessment || null,
     riskAssessmentHistory: record.riskAssessmentHistory || [],
+    approvalHistory: Array.isArray(record.approvalHistory) ? record.approvalHistory : [],
     closure: record.closure || null,
     jira: record.jiraIssueKey || 'Not linked',
     createdAt: record.createdAt,
@@ -153,6 +172,9 @@ export default function App() {
   const [historicalError, setHistoricalError] = useState('');
   const [backfill, setBackfill] = useState({ cursor: null, running: false, summary: null });
   const [closureForm, setClosureForm] = useState(emptyClosureForm);
+  const [approvalDecision, setApprovalDecision] = useState('approve');
+  const [approvalReason, setApprovalReason] = useState('');
+  const [approvalError, setApprovalError] = useState('');
   // PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT.
   // `rows` holds the exported JSONL rows for the download button only. They are
   // never rendered, so no record detail is shown on screen.
@@ -338,6 +360,49 @@ function openClose(item) {
   setClosureForm(emptyClosureForm);
   setFormError('');
   setModal('close');
+}
+
+function openApproval(item, decision) {
+  setSelected(item);
+  setApprovalDecision(decision);
+  setApprovalReason('');
+  setApprovalError('');
+  setModal('approval');
+}
+
+async function submitApproval(event) {
+  event.preventDefault();
+  if (!selected?.id) return;
+
+  if (approvalDecision === 'reject' && !approvalReason.trim()) {
+    setApprovalError('A rejection reason is required.');
+    return;
+  }
+
+  setSaving(true);
+  setApprovalError('');
+  try {
+    const updated = await invoke('recordApprovalDecision', {
+      id: selected.id,
+      decision: approvalDecision,
+      reason: approvalReason,
+    });
+    const mapped = fromApi(updated);
+    setCommitments(current =>
+      current.map(item => (item.id === mapped.id ? mapped : item))
+    );
+    setSelected(mapped);
+    setModal('view');
+    setNotice(
+      `Approval decision recorded: ${APPROVAL_DECISION_LABELS[approvalDecision] || approvalDecision}. Risk reassessed to ${mapped.risk}.`
+    );
+  } catch (error) {
+    setApprovalError(
+      error?.message || 'Unable to record this approval decision.'
+    );
+  } finally {
+    setSaving(false);
+  }
 }
 
 async function submitClosure(event) {
@@ -593,7 +658,7 @@ function downloadTrainingDataset() {
               onCreate={handleCreateFromExtraction}
             />
           )}
-          {page === 'approvals' && <Approvals items={commitments} onView={item => { setSelected(item); setModal('view'); }} />}
+          {page === 'approvals' && <Approvals items={commitments} onView={item => { setSelected(item); setModal('view'); }} onDecision={openApproval} />}
           {page === 'risks' && (
             <Risks
               items={commitments}
@@ -616,7 +681,7 @@ function downloadTrainingDataset() {
     {modal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !saving) setModal(null); }}>
       <section className="commitment-modal" role="dialog" aria-modal="true" aria-labelledby="commitment-modal-title">
         <div className="modal-heading">
-          <div><div className="eyebrow">COMMITMENT MANAGEMENT</div><h2 id="commitment-modal-title">{modal === 'create' ? 'New commitment' : modal === 'edit' ? 'Edit commitment' : modal === 'close' ? 'Record final outcome' : 'Commitment details'}</h2><p>{modal === 'view' ? `Record ${displayId(selected?.id)}` : modal === 'close' ? 'Preserve the delivery outcome and lessons for future decisions.' : 'Capture the customer promise and assign clear ownership.'}</p></div>
+          <div><div className="eyebrow">COMMITMENT MANAGEMENT</div><h2 id="commitment-modal-title">{modal === 'create' ? 'New commitment' : modal === 'edit' ? 'Edit commitment' : modal === 'close' ? 'Record final outcome' : modal === 'approval' ? 'Record approval decision' : 'Commitment details'}</h2><p>{modal === 'view' ? `Record ${displayId(selected?.id)}` : modal === 'close' ? 'Preserve the delivery outcome and lessons for future decisions.' : modal === 'approval' ? 'Human-only approval action recorded in the audit trail.' : 'Capture the customer promise and assign clear ownership.'}</p></div>
           <button className="modal-close" onClick={() => setModal(null)} aria-label="Close" disabled={saving}>×</button>
         </div>
         {modal === 'view' && selected ? <div className="detail-content">
@@ -633,8 +698,19 @@ function downloadTrainingDataset() {
           </div>
           <div className="detail-description"><strong>Description</strong><p>{selected.description || 'No description provided.'}</p></div>
           {selected.closure && <div className="closure-summary"><h3>Recorded outcome: {selected.closure.outcome.replaceAll('_', ' ')}</h3><p>Closed {selected.closure.closedAt ? new Date(selected.closure.closedAt).toLocaleString() : 'at an unrecorded time'} · Promised date {selected.closure.originalPromisedDueDate || 'not recorded'} · Actual completion {selected.closure.actualCompletionDate || 'not applicable'}{selected.closure.delayDurationDays > 0 ? ` · ${selected.closure.delayDurationDays} days late` : ''}</p>{selected.closure.delayReason && <p><b>Delay reason:</b> {selected.closure.delayReason}</p>}{selected.closure.incompleteWorkExplanation && <p><b>Incomplete work:</b> {selected.closure.incompleteWorkExplanation}</p>}{selected.closure.cancellationReason && <p><b>Cancellation reason:</b> {selected.closure.cancellationReason}</p>}{selected.closure.lessonsLearned && <p><b>Lessons learned:</b> {selected.closure.lessonsLearned}</p>}{selected.closure.closureNotes && <p><b>Closure notes:</b> {selected.closure.closureNotes}</p>}</div>}
+          <ApprovalHistory history={selected.approvalHistory} />
           <HistoricalIntelligence result={historical} loading={historicalLoading} error={historicalError} backfill={backfill} onBackfill={() => runEmbeddingBackfill()} onRetry={ids => runEmbeddingBackfill(ids)} onInspect={item => { setHistorical(null); setSelected(fromApi(item)); }} />
-          <div className="modal-actions">{!selected.closure && <button className="primary-button" onClick={() => openClose(selected)}>Record outcome</button>}<button className="secondary-button" onClick={() => openEdit(selected)}>Edit commitment</button><button className="danger-button" onClick={() => deleteCommitment(selected)}>Delete</button></div>
+          <div className="modal-actions">
+            {!selected.closure && ['Needs approval', 'In review'].includes(selected.status) && <>
+              <button className="primary-button" onClick={() => openApproval(selected, 'approve')}>Approve</button>
+              <button className="danger-button" onClick={() => openApproval(selected, 'reject')}>Reject</button>
+            </>}
+            {!selected.closure && selected.status === 'Needs approval' && <button className="secondary-button" onClick={() => openApproval(selected, 'return_to_review')}>Move to review</button>}
+            {!selected.closure && ['Approved', 'Rejected'].includes(selected.status) && <button className="secondary-button" onClick={() => openApproval(selected, 'return_to_review')}>Return to review</button>}
+            {!selected.closure && <button className="primary-button" onClick={() => openClose(selected)}>Record outcome</button>}
+            <button className="secondary-button" onClick={() => openEdit(selected)}>Edit commitment</button>
+            <button className="danger-button" onClick={() => deleteCommitment(selected)}>Delete</button>
+          </div>
         </div> : modal === 'close' ? <form onSubmit={submitClosure}>
           <div className="form-grid">
             <label className="form-field">Final outcome *<select value={closureForm.outcome} onChange={event => setClosureForm({ ...closureForm, outcome: event.target.value })}><option value="fulfilled">Fulfilled</option><option value="delayed">Delayed</option><option value="partially_fulfilled">Partially fulfilled</option><option value="cancelled">Cancelled</option></select></label>
@@ -647,6 +723,15 @@ function downloadTrainingDataset() {
           </div>
           {formError && <div className="form-error" role="alert">{formError}</div>}
           <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal('view')} disabled={saving}>Cancel</button><button type="submit" className="primary-button" disabled={saving}>{saving ? 'Recording…' : 'Record final outcome'}</button></div>
+        </form> : modal === 'approval' && selected ? <form onSubmit={submitApproval}>
+          <div className="approval-decision-summary">
+            <div><span>Commitment</span><strong>{selected.title}</strong></div>
+            <div><span>Current status</span><Status value={selected.status} /></div>
+            <div><span>Decision</span><strong>{APPROVAL_DECISION_LABELS[approvalDecision] || approvalDecision}</strong></div>
+          </div>
+          <label className="form-field">{approvalDecision === 'reject' ? 'Rejection reason *' : 'Decision note (optional)'}<textarea autoFocus value={approvalReason} onChange={event => setApprovalReason(event.target.value)} rows="4" maxLength={2000} placeholder={approvalDecision === 'reject' ? 'Explain why this commitment is rejected.' : 'Optional note for the audit trail.'} /></label>
+          {approvalError && <div className="form-error" role="alert">{approvalError}</div>}
+          <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal('view')} disabled={saving}>Cancel</button><button type="submit" className={approvalDecision === 'reject' ? 'danger-button' : 'primary-button'} disabled={saving}>{saving ? 'Recording…' : approvalDecision === 'reject' ? 'Confirm rejection' : approvalDecision === 'approve' ? 'Confirm approval' : 'Confirm return to review'}</button></div>
         </form> : <form onSubmit={saveCommitment}>
           <div className="form-grid">
             <label className="form-field form-span-2">Commitment title *<input autoFocus value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="e.g. Deliver SSO integration" maxLength={150} /></label>
@@ -655,7 +740,7 @@ function downloadTrainingDataset() {
             <label className="form-field">Category<select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{['Feature', 'Integration', 'Customization', 'Delivery', 'Migration', 'Support', 'Training', 'Other'].map(x => <option key={x}>{x}</option>)}</select></label>
             <div className="form-field"><label htmlFor="commitment-owner">Owner *</label><input id="commitment-owner" value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="Responsible person" maxLength={150} /></div>
             <label className="form-field">Due date *<input type="date" value={form.due} onChange={e => setForm({ ...form, due: e.target.value })} /></label>
-          {modal === 'edit' && (selected?.closure ? <div className="form-field"><span>Lifecycle status</span><strong>Final outcome is recorded and cannot be changed.</strong></div> : <label className="form-field">Lifecycle status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{Object.keys(STATUS_TO_API).filter(x => !['Fulfilled', 'Delayed', 'Partially fulfilled', 'Cancelled'].includes(x)).map(x => <option key={x}>{x}</option>)}</select></label>)}
+          {modal === 'edit' && (selected?.closure ? <div className="form-field"><span>Lifecycle status</span><strong>Final outcome is recorded and cannot be changed.</strong></div> : <label className="form-field">Lifecycle status<select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>{(EDITABLE_STATUS_OPTIONS[selected?.status] || [form.status]).map(x => <option key={x}>{x}</option>)}</select>{(EDITABLE_STATUS_OPTIONS[selected?.status] || []).length === 1 && <span className="field-hint">Approval decisions are recorded from the Approval Queue or commitment details.</span>}</label>)}
             <label className="form-field form-span-2">Description<textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="Describe exactly what was promised, including scope or acceptance criteria." rows="4" maxLength={2000} /></label>
           </div>
           {formError && <div className="form-error" role="alert">{formError}</div>}
@@ -722,6 +807,22 @@ function Detail({ label, value }) {
   return <div className="detail-item"><span>{label}</span><strong>{value}</strong></div>;
 }
 
+function ApprovalHistory({ history }) {
+  const entries = Array.isArray(history) ? history : [];
+  return <section className="approval-history">
+    <div className="approval-history-heading"><h3>Approval decision history</h3><p>Every decision records the operator account ID and timestamp in the audit trail. Rejection reasons are preserved below.</p></div>
+    {entries.length === 0 ? <div className="historical-state">No approval decisions have been recorded yet.</div> : entries.slice().reverse().map(entry => {
+      const fromLabel = API_TO_STATUS[entry.fromStatus] || entry.fromStatus;
+      const toLabel = API_TO_STATUS[entry.toStatus] || entry.toStatus;
+      return <article className="approval-history-item" key={entry.id}>
+        <div className="approval-history-item-head"><strong>{APPROVAL_DECISION_LABELS[entry.decision] || entry.decision}</strong><span>{fromLabel} → {toLabel}</span></div>
+        <p>Recorded {entry.decidedAt ? new Date(entry.decidedAt).toLocaleString() : 'at an unrecorded time'} by <code>{entry.actorAccountId || 'unknown actor'}</code></p>
+        {entry.reason && <p className={entry.decision === 'reject' ? 'approval-reason rejection-reason' : 'approval-reason'}><b>{entry.decision === 'reject' ? 'Rejection reason' : 'Decision note'}:</b> {entry.reason}</p>}
+      </article>;
+    })}
+  </section>;
+}
+
 function HistoricalIntelligence({ result, loading, error, backfill, onBackfill, onRetry, onInspect }) {
   return <section className="historical-intelligence">
     <div className="historical-heading"><div><h3>Historical Intelligence</h3><p>Sentence Transformer cosine similarity ranks closed commitments. Scores are similarity measures, not delivery probabilities.</p></div></div>
@@ -773,9 +874,9 @@ function Ledger({ items, query, setQuery, status, setStatus, risk, setRisk, onCr
   </>;
 }
 
-function Approvals({ items, onView }) {
+function Approvals({ items, onView, onDecision }) {
   const pending = items.filter(x => ['Needs approval', 'In review'].includes(x.status));
-  return <><Heading eyebrow="GOVERNANCE" title="Approval Queue" description="Review proposed customer commitments before they become delivery obligations." /><div className="panel queue-panel"><div className="panel-header"><div><h2>Pending reviews</h2><p>{pending.length} commitments need a decision</p></div><span className="status-pill purple">Human review required</span></div>{pending.map(x => <div className="queue-item" key={x.id}><div className="queue-copy"><strong>{x.title}</strong><span>{x.customer} · {displayId(x.id)} · Owner: {x.owner}</span><div className="queue-tags"><Risk value={x.risk} /><span>Due {x.due || 'not set'}</span></div></div><div className="queue-actions"><button className="secondary-button" onClick={() => onView(x)}>View details</button></div></div>)}{pending.length === 0 && <div className="empty-state">No commitments are awaiting review.</div>}</div></>;
+  return <><Heading eyebrow="GOVERNANCE" title="Approval Queue" description="Review proposed customer commitments before they become delivery obligations. Approval decisions are restricted to Jira site administrators." /><div className="panel queue-panel"><div className="panel-header"><div><h2>Pending reviews</h2><p>{pending.length} commitments need a decision</p></div><span className="status-pill purple">Human review required</span></div>{pending.map(x => <div className="queue-item" key={x.id}><div className="queue-copy"><strong>{x.title}</strong><span>{x.customer} · {displayId(x.id)} · Owner: {x.owner}</span><div className="queue-tags"><Risk value={x.risk} /><span>Due {x.due || 'not set'}</span></div></div><div className="queue-actions"><button className="secondary-button" onClick={() => onView(x)}>View details</button><button className="primary-button" onClick={() => onDecision(x, 'approve')}>Approve</button><button className="danger-button" onClick={() => onDecision(x, 'reject')}>Reject</button></div></div>)}{pending.length === 0 && <div className="empty-state">No commitments are awaiting review.</div>}</div></>;
 }
 
 
