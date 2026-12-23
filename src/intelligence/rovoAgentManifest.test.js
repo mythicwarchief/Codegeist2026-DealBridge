@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -33,16 +34,104 @@ const expectedActionKeys = [
 const expectedPromptReference =
   'resource:agent-resource;prompts/dealbridge-agent-prompt.txt';
 
-async function loadValidatedManifest() {
-  const previousCwd = process.cwd();
+function createForgeValidationFixture({ includeAgentPrompt = true } = {}) {
+  /*
+   * The production manifest intentionally uses Forge manual packaging paths
+   * that point at the generated ARM64 candidate:
+   *   - app.package.path: phase3-arm64-package/function
+   *   - resources.main.path: phase3-arm64-package/resources/main
+   *
+   * Those generated directories do not exist during a clean `npm test` run
+   * (and are not committed). @forge/manifest resolves handlers, resources and
+   * prompt files relative to the directory containing the manifest it is
+   * given. Building a temporary validation root with the real manifest and the
+   * real repository source files staged at those declared paths exercises the
+   * full validator without changing production manifest semantics or relying
+   * on generated candidate artifacts.
+   */
+  const validationRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'dealbridge-forge-manifest-')
+  );
   try {
-    // @forge/manifest validates the manifest.yml in the current directory and
-    // interpolates the declared prompt resource from disk.
-    process.chdir(repoRoot);
-    const result = await validate(false);
-    return result;
+    const manifestPath = path.join(validationRoot, 'manifest.yml');
+    const repositoryManifestPath = path.join(repoRoot, 'manifest.yml');
+    fs.copyFileSync(repositoryManifestPath, manifestPath);
+
+    const functionDirectory = path.join(
+      validationRoot,
+      'phase3-arm64-package',
+      'function'
+    );
+    const functionEntry = path.join(functionDirectory, 'index.js');
+    fs.mkdirSync(functionDirectory, { recursive: true });
+    // Stage the real repository handler source at the manifest-declared
+    // manual package entrypoint path. The candidate builder later bundles this
+    // entrypoint for the ARM64 deployment artifact.
+    fs.copyFileSync(path.join(repoRoot, 'src', 'index.js'), functionEntry);
+
+    const uiDirectory = path.join(
+      validationRoot,
+      'phase3-arm64-package',
+      'resources',
+      'main'
+    );
+    fs.mkdirSync(path.dirname(uiDirectory), { recursive: true });
+    // Copy the real Custom UI source entry (including index.html) to the
+    // manifest-declared manual resource path.
+    fs.cpSync(path.join(repoRoot, 'static', 'hello-world', 'public'), uiDirectory, {
+      recursive: true,
+    });
+
+    const agentResourceDirectory = path.join(validationRoot, 'resource', 'agent');
+    const stagedPromptPath = path.join(
+      agentResourceDirectory,
+      'prompts',
+      'dealbridge-agent-prompt.txt'
+    );
+    if (includeAgentPrompt) {
+      fs.cpSync(path.join(repoRoot, 'resource', 'agent'), agentResourceDirectory, {
+        recursive: true,
+      });
+      assert.equal(
+        fs.existsSync(stagedPromptPath),
+        true,
+        'The validation fixture must include the real Agent prompt resource.'
+      );
+    }
+
+    return {
+      validationRoot,
+      manifestPath,
+      functionEntry,
+      uiDirectory,
+      agentResourceDirectory,
+      stagedPromptPath,
+    };
+  } catch (error) {
+    fs.rmSync(validationRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function removeValidationFixture(validationRoot) {
+  fs.rmSync(validationRoot, { recursive: true, force: true });
+}
+
+async function loadValidatedManifest(options) {
+  const fixture = createForgeValidationFixture(options);
+  try {
+    // Pass the explicit manifest path so @forge/manifest treats the temporary
+    // validation root as the Forge application root and resolves every
+    // handler, resource and prompt relative to it.
+    const result = await validate(false, fixture.manifestPath);
+    return {
+      result,
+      validationRoot: fixture.validationRoot,
+      manifestPath: fixture.manifestPath,
+      stagedPromptPath: fixture.stagedPromptPath,
+    };
   } finally {
-    process.chdir(previousCwd);
+    removeValidationFixture(fixture.validationRoot);
   }
 }
 
@@ -56,8 +145,23 @@ function assertNoValidationErrors(result) {
 }
 
 test('manifest declares exactly one custom DealBridge Rovo Agent with a resolved prompt resource', async () => {
-  const result = await loadValidatedManifest();
+  const { result, validationRoot, manifestPath } = await loadValidatedManifest();
   assertNoValidationErrors(result);
+  assert.equal(
+    path.resolve(result.manifestObject.filePath),
+    manifestPath,
+    'Forge validation must use the explicit validation manifest path'
+  );
+  assert.equal(
+    path.dirname(path.resolve(result.manifestObject.filePath)),
+    validationRoot,
+    'Forge validation must treat the fixture root as the application root'
+  );
+  assert.equal(
+    fs.existsSync(validationRoot),
+    false,
+    'The temporary validation root must be removed after validation'
+  );
 
   const manifest = result.manifestObject.typedContent;
   const agents = manifest.modules['rovo:agent'];
@@ -142,8 +246,51 @@ test('manifest declares exactly one custom DealBridge Rovo Agent with a resolved
   }
 });
 
+test('Forge manifest validation resolves the Agent prompt from the validated application root', async () => {
+  // Remove the prompt from the temporary validation root while leaving the
+  // real repository prompt in place. Full validation must fail because it
+  // resolves the prompt relative to the validated manifest root, not the
+  // repository working directory and not any other global location.
+  const fixture = createForgeValidationFixture({ includeAgentPrompt: false });
+  try {
+    const result = await validate(false, fixture.manifestPath);
+    assert.equal(
+      result.success,
+      false,
+      'Validation must fail when the Agent prompt is missing from the validated application root'
+    );
+    const missingPromptError = result.errors?.find((error) =>
+      /error while reading resource file/i.test(error.message)
+    );
+    assert.ok(
+      missingPromptError,
+      `Expected a missing prompt resource error, got: ${JSON.stringify(result.errors)}`
+    );
+    assert.ok(
+      missingPromptError.message.includes('resource/agent/prompts/dealbridge-agent-prompt.txt'),
+      `Expected the error to identify the Agent prompt path, got: ${missingPromptError.message}`
+    );
+    assert.ok(
+      missingPromptError.message.includes(fixture.validationRoot),
+      `Expected the error to resolve inside the validated application root, got: ${missingPromptError.message}`
+    );
+    assert.equal(
+      fs.existsSync(fixture.validationRoot),
+      true,
+      'The validation root should still exist while the test is running'
+    );
+  } finally {
+    removeValidationFixture(fixture.validationRoot);
+  }
+  assert.equal(
+    fs.existsSync(fixture.validationRoot),
+    false,
+    'The temporary validation root must be removed even when validation fails'
+  );
+});
+
 test('agent attaches exactly the five existing GET-only Stage 3 actions and nothing forbidden', async () => {
-  const result = await loadValidatedManifest();
+  const { result } = await loadValidatedManifest();
   assertNoValidationErrors(result);
 
   const manifest = result.manifestObject.typedContent;
