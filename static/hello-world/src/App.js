@@ -93,7 +93,25 @@ const emptyClosureForm = {
   closureNotes: '',
 };
 
+// Human-readable names for optional Jira fields that Jira did not return.
+// Missing data is shown honestly instead of being replaced with a guess.
+const JIRA_MISSING_LABELS = {
+  summary: 'summary',
+  status: 'status',
+  statusCategory: 'status category',
+  assignee: 'assignee',
+  dueDate: 'due date',
+  priority: 'priority',
+  resolution: 'resolution',
+  labels: 'labels',
+};
+
 function fromApi(record) {
+  // `record.jira` is the single canonical Jira evidence object stored by the
+  // server and read by the risk engine. The UI never reads a separate
+  // `jiraIssueKey` mirror, so the displayed issue and scored evidence cannot
+  // disagree.
+  const jira = record.jira && typeof record.jira === 'object' ? { ...record.jira } : null;
   return {
     id: record.id,
     customer: record.customer || '',
@@ -109,7 +127,8 @@ function fromApi(record) {
     riskAssessmentHistory: record.riskAssessmentHistory || [],
     approvalHistory: Array.isArray(record.approvalHistory) ? record.approvalHistory : [],
     closure: record.closure || null,
-    jira: record.jiraIssueKey || 'Not linked',
+    jira,
+    evidenceLastChecked: record.evidenceLastChecked || '',
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -131,6 +150,12 @@ function toApi(form) {
 function displayId(id) {
   if (!id) return '—';
   return id.startsWith('DB-') ? id : `DB-${id.slice(0, 8).toUpperCase()}`;
+}
+
+function formatJiraTimestamp(value) {
+  if (!value) return 'Not synchronized yet';
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString();
 }
 
 const navigation = [
@@ -175,6 +200,10 @@ export default function App() {
   const [approvalDecision, setApprovalDecision] = useState('approve');
   const [approvalReason, setApprovalReason] = useState('');
   const [approvalError, setApprovalError] = useState('');
+  // Stage 2 Jira actions are tracked separately so each linked commitment can
+  // show its own loading state without blocking unrelated records.
+  const [jiraBusy, setJiraBusy] = useState(null);
+  const [jiraError, setJiraError] = useState(null);
   // PHASE 4 / P4.0: READ-ONLY TRAINING DATA EXPORT.
   // `rows` holds the exported JSONL rows for the download button only. They are
   // never rendered, so no record detail is shown on screen.
@@ -213,7 +242,9 @@ export default function App() {
       item.customer,
       item.title,
       item.owner,
-      item.jira || '',
+      item.jira?.issueKey || '',
+      item.jira?.summary || '',
+      item.jira?.status || '',
     ];
     return searchable.some(value => String(value).toLowerCase().includes(q))
       && (status === 'All statuses' || item.status === status)
@@ -333,6 +364,102 @@ export default function App() {
     );
   } finally {
     setReassessingId(null);
+  }
+}
+
+function applyCommitmentUpdate(updated) {
+  const mapped = fromApi(updated);
+  setCommitments(current =>
+    current.map(item => (item.id === mapped.id ? mapped : item))
+  );
+  setSelected(current => (current?.id === mapped.id ? mapped : current));
+  return mapped;
+}
+
+async function linkJira(item, issueKey) {
+  if (!item?.id) {
+    setJiraError({ id: 'jira', message: 'Select a commitment before linking a Jira issue.' });
+    return false;
+  }
+
+  if (!issueKey?.trim()) {
+    setJiraError({ id: item.id, message: 'Enter a Jira issue key such as DB-123.' });
+    return false;
+  }
+
+  setJiraBusy({ id: item.id, action: 'link' });
+  setJiraError(null);
+  setNotice('');
+  try {
+    // The browser sends only the commitment ID and issue key. The server reads
+    // the actual Jira issue and rejects any client-supplied Jira snapshot.
+    const updated = await invoke('linkJiraIssue', {
+      id: item.id,
+      issueKey: issueKey.trim(),
+    });
+    const mapped = applyCommitmentUpdate(updated);
+    setNotice(
+      `Jira issue ${mapped.jira?.issueKey || issueKey.trim()} linked. Risk reassessed to ${mapped.risk}.`
+    );
+    return true;
+  } catch (error) {
+    setJiraError({
+      id: item.id,
+      message: error?.message || 'Unable to link this Jira issue.',
+    });
+    return false;
+  } finally {
+    setJiraBusy(null);
+  }
+}
+
+async function syncJira(item) {
+  if (!item?.id) return;
+
+  setJiraBusy({ id: item.id, action: 'sync' });
+  setJiraError(null);
+  setNotice('');
+  try {
+    const updated = await invoke('syncJiraIssue', { id: item.id });
+    const mapped = applyCommitmentUpdate(updated);
+    setNotice(
+      `Jira evidence synchronized for ${mapped.jira?.issueKey || 'the linked issue'}. Risk reassessed to ${mapped.risk}.`
+    );
+  } catch (error) {
+    setJiraError({
+      id: item.id,
+      message: error?.message || 'Unable to synchronize Jira evidence.',
+    });
+  } finally {
+    setJiraBusy(null);
+  }
+}
+
+async function unlinkJira(item) {
+  if (!item?.id) return;
+
+  const issueKey = item.jira?.issueKey || 'the linked issue';
+  const confirmed = window.confirm(
+    `Unlink ${issueKey} from ${displayId(item.id)}? Jira-specific risk signals will be removed, but the commitment and its approval or closure state will not change.`
+  );
+  if (!confirmed) return;
+
+  setJiraBusy({ id: item.id, action: 'unlink' });
+  setJiraError(null);
+  setNotice('');
+  try {
+    const updated = await invoke('unlinkJiraIssue', { id: item.id });
+    const mapped = applyCommitmentUpdate(updated);
+    setNotice(
+      `Jira issue unlinked from ${displayId(mapped.id)}. Jira-specific risk signals were removed and risk was reassessed to ${mapped.risk}.`
+    );
+  } catch (error) {
+    setJiraError({
+      id: item.id,
+      message: error?.message || 'Unable to unlink this Jira issue.',
+    });
+  } finally {
+    setJiraBusy(null);
   }
 }
 
@@ -666,7 +793,18 @@ function downloadTrainingDataset() {
               reassessingId={reassessingId}
             />
           )}
-          {['connections', 'evidence', 'settings'].includes(page) && <IntegrationPage page={page} />}
+          {['evidence', 'settings'].includes(page) && <IntegrationPage page={page} />}
+          {page === 'connections' && (
+            <JiraConnectionsPage
+              items={commitments}
+              busy={jiraBusy}
+              error={jiraError}
+              onLink={linkJira}
+              onSync={syncJira}
+              onUnlink={unlinkJira}
+              onView={item => { setSelected(item); setModal('view'); }}
+            />
+          )}
           {page === 'training' && (
             <TrainingExportPage
               state={training}
@@ -693,10 +831,19 @@ function downloadTrainingDataset() {
             <Detail label="Owner" value={selected.owner} />
             <Detail label="Due date" value={selected.due || '—'} />
             <Detail label="Risk" value={selected.risk} />
-            <Detail label="Jira issue" value={selected.jira || 'Not linked'} />
+            <Detail label="Jira issue" value={selected.jira?.issueKey || 'Not linked'} />
             <Detail label="Record ID" value={displayId(selected.id)} />
           </div>
           <div className="detail-description"><strong>Description</strong><p>{selected.description || 'No description provided.'}</p></div>
+          <JiraPanel
+            key={selected.id}
+            item={selected}
+            busy={jiraBusy}
+            error={jiraError}
+            onLink={linkJira}
+            onSync={syncJira}
+            onUnlink={unlinkJira}
+          />
           {selected.closure && <div className="closure-summary"><h3>Recorded outcome: {selected.closure.outcome.replaceAll('_', ' ')}</h3><p>Closed {selected.closure.closedAt ? new Date(selected.closure.closedAt).toLocaleString() : 'at an unrecorded time'} · Promised date {selected.closure.originalPromisedDueDate || 'not recorded'} · Actual completion {selected.closure.actualCompletionDate || 'not applicable'}{selected.closure.delayDurationDays > 0 ? ` · ${selected.closure.delayDurationDays} days late` : ''}</p>{selected.closure.delayReason && <p><b>Delay reason:</b> {selected.closure.delayReason}</p>}{selected.closure.incompleteWorkExplanation && <p><b>Incomplete work:</b> {selected.closure.incompleteWorkExplanation}</p>}{selected.closure.cancellationReason && <p><b>Cancellation reason:</b> {selected.closure.cancellationReason}</p>}{selected.closure.lessonsLearned && <p><b>Lessons learned:</b> {selected.closure.lessonsLearned}</p>}{selected.closure.closureNotes && <p><b>Closure notes:</b> {selected.closure.closureNotes}</p>}</div>}
           <ApprovalHistory history={selected.approvalHistory} />
           <HistoricalIntelligence result={historical} loading={historicalLoading} error={historicalError} backfill={backfill} onBackfill={() => runEmbeddingBackfill()} onRetry={ids => runEmbeddingBackfill(ids)} onInspect={item => { setHistorical(null); setSelected(fromApi(item)); }} />
@@ -759,7 +906,7 @@ function Overview({ commitments, onLedger, onCreate, onApprovals }) {
   const active = commitments.filter(x => !['Fulfilled', 'Delayed', 'Partially fulfilled', 'Cancelled'].includes(x.status));
   const awaiting = commitments.filter(x => ['Needs approval', 'In review'].includes(x.status));
   const highRisk = commitments.filter(x => ['High', 'Critical'].includes(x.risk));
-  const linked = commitments.filter(x => x.jira && x.jira !== 'Not linked');
+  const linked = commitments.filter(x => x.jira?.issueKey);
   return <>
     <Heading eyebrow="COMMITMENT GOVERNANCE" title="Workspace overview" description="Current health of customer commitments stored in your Atlassian workspace." action={<button className="primary-button" onClick={onCreate}>＋ New commitment</button>} />
     <div className="notice-banner"><div className="notice-icon">✓</div><div><strong>Connected to Forge storage</strong><span>Changes are saved to your app's persistent commitment store.</span></div><button onClick={onLedger}>Explore ledger →</button></div>
@@ -805,6 +952,121 @@ function Risk({ value }) {
 
 function Detail({ label, value }) {
   return <div className="detail-item"><span>{label}</span><strong>{value}</strong></div>;
+}
+
+function JiraEvidence({ item }) {
+  const jira = item.jira || {};
+  const labels = Array.isArray(jira.labels) ? jira.labels : [];
+  const missingFields = Array.isArray(jira.missingFields) ? jira.missingFields : [];
+  const blockedSignals = Array.isArray(jira.blockedSignals) ? jira.blockedSignals : [];
+  return <div className="jira-evidence">
+    <div className="jira-evidence-head">
+      <div><span className="eyebrow">AUTHORITATIVE JIRA EVIDENCE</span><strong>{jira.issueKey}</strong></div>
+      <span className={`status-pill ${jira.blocked ? 'red' : 'blue'}`}>{jira.blocked ? 'Blocked signal' : 'No blocking signal'}</span>
+    </div>
+    <p className="jira-summary">{jira.summary || 'Jira did not return a summary.'}</p>
+    <div className="detail-grid jira-evidence-grid">
+      <Detail label="Jira status" value={jira.status || 'Not returned'} />
+      <Detail label="Status category" value={jira.statusCategory || 'Not returned'} />
+      <Detail label="Assignee" value={jira.assignee || 'Unassigned / not returned'} />
+      <Detail label="Priority" value={jira.priority || 'Not returned'} />
+      <Detail label="Jira due date" value={jira.dueDate || 'Not returned'} />
+      <Detail label="Resolution" value={jira.resolution || 'Unresolved / not returned'} />
+      <Detail label="Labels" value={labels.length ? labels.join(', ') : 'No labels returned'} />
+      <Detail label="Last synchronized" value={formatJiraTimestamp(item.evidenceLastChecked || jira.retrievedAt)} />
+    </div>
+    {jira.blocked && <div className="jira-blocked-signal"><strong>Blocked evidence</strong><span>{blockedSignals.length ? blockedSignals.join('; ') : 'Jira returned a blocking signal.'}</span></div>}
+    {missingFields.length > 0 && <p className="jira-missing">Jira did not return: {missingFields.map(field => JIRA_MISSING_LABELS[field] || field).join(', ')}. These fields are left blank rather than guessed.</p>}
+  </div>;
+}
+
+function JiraPanel({ item, busy, error, onLink, onSync, onUnlink }) {
+  const [issueKey, setIssueKey] = useState('');
+  const linked = Boolean(item?.jira?.issueKey);
+  const busyForItem = busy?.id === item?.id;
+  // Only one Jira mutation may run at a time because the parent tracks a
+  // single busy state. Disabling every control while any operation is active
+  // prevents overlapping requests and stale loading indicators.
+  const controlsDisabled = Boolean(busy);
+  const action = busyForItem ? busy.action : null;
+  const itemError = error?.id === item?.id ? error.message : '';
+
+  async function submitLink(event) {
+    event.preventDefault();
+    if (controlsDisabled || !issueKey.trim()) return;
+    const succeeded = await onLink(item, issueKey);
+    if (succeeded) setIssueKey('');
+  }
+
+  return <section className="jira-panel">
+    <div className="jira-panel-heading">
+      <div><h3>Jira delivery evidence</h3><p>Issues are read from Jira as you. DealBridge stores normalized evidence and recalculates risk with the existing engine.</p></div>
+      <span className={`status-pill ${linked ? 'green' : 'gray'}`}>{linked ? 'Linked' : 'Not linked'}</span>
+    </div>
+    {linked ? <JiraEvidence item={item} /> : <div className="jira-empty">No Jira issue is linked to this commitment yet. Enter an issue key such as DB-123 to connect delivery work.</div>}
+    {linked && <div className="jira-actions">
+      <button type="button" className="secondary-button" onClick={() => onSync(item)} disabled={controlsDisabled}>{action === 'sync' ? 'Synchronizing…' : 'Sync Jira evidence'}</button>
+      <button type="button" className="danger-button" onClick={() => onUnlink(item)} disabled={controlsDisabled}>{action === 'unlink' ? 'Unlinking…' : 'Unlink issue'}</button>
+    </div>}
+    <form className="jira-link-form" onSubmit={submitLink}>
+      <label className="form-field">{linked ? 'Link a different Jira issue' : 'Jira issue key'}<input value={issueKey} onChange={event => setIssueKey(event.target.value)} placeholder="e.g. DB-123" maxLength={64} disabled={controlsDisabled} /></label>
+      <button type="submit" className="primary-button" disabled={controlsDisabled || !issueKey.trim()}>{action === 'link' ? 'Linking…' : linked ? 'Replace link' : 'Link issue'}</button>
+    </form>
+    {itemError && <div className="form-error" role="alert">{itemError}</div>}
+  </section>;
+}
+
+function JiraConnectionsPage({ items, busy, error, onLink, onSync, onUnlink, onView }) {
+  const [selectedId, setSelectedId] = useState('');
+  const [issueKey, setIssueKey] = useState('');
+  const selected = items.find(item => item.id === selectedId) || null;
+  const linked = items.filter(item => item.jira?.issueKey);
+  const selectedBusy = Boolean(selected && busy?.id === selected.id);
+
+  async function submitPageLink(event) {
+    event.preventDefault();
+    if (busy || !selected || !issueKey.trim()) return;
+    const succeeded = await onLink(selected, issueKey);
+    if (succeeded) setIssueKey('');
+  }
+
+  return <>
+    <Heading eyebrow="INTEGRATIONS" title="Jira Connections" description="Link commitments to the Jira issues delivering them and synchronize authoritative Jira evidence." />
+    <div className="notice-banner"><div className="notice-icon">↗</div><div><strong>Jira is read as the signed-in user</strong><span>DealBridge never accepts Jira evidence from the browser and never exposes Jira credentials or tokens.</span></div></div>
+    <div className="dashboard-grid">
+      <section className="panel">
+        <div className="panel-header"><div><h2>Link an issue</h2><p>Choose a commitment and enter its Jira issue key. Linking or syncing never approves or rejects the commitment.</p></div><span className="status-pill blue">{linked.length} linked</span></div>
+        <form className="jira-page-form" onSubmit={submitPageLink}>
+          <label className="form-field">Commitment<select value={selectedId} onChange={event => setSelectedId(event.target.value)} disabled={Boolean(busy)}><option value="">Select a commitment</option>{items.map(item => <option key={item.id} value={item.id}>{displayId(item.id)} · {item.title}{item.jira?.issueKey ? ` · ${item.jira.issueKey}` : ''}</option>)}</select></label>
+          <label className="form-field">Jira issue key<input value={issueKey} onChange={event => setIssueKey(event.target.value)} placeholder="e.g. DB-123" maxLength={64} disabled={Boolean(busy)} /></label>
+          <button type="submit" className="primary-button" disabled={!selected || !issueKey.trim() || Boolean(busy)}>{selectedBusy && busy.action === 'link' ? 'Linking…' : 'Link issue'}</button>
+        </form>
+        {selected ? <JiraPanel key={selected.id} item={selected} busy={busy} error={error} onLink={onLink} onSync={onSync} onUnlink={onUnlink} /> : <div className="empty-state">Select a commitment to link or manage its Jira issue.</div>}
+      </section>
+      <section className="panel jira-linked-panel">
+        <div className="panel-header"><div><h2>Linked Jira issues</h2><p>{linked.length} commitment(s) currently have authoritative Jira evidence.</p></div></div>
+        {linked.length === 0 ? <div className="empty-state">No Jira issues are linked yet. Select a commitment and enter an issue key to get started.</div> : linked.map(item => <article className="jira-linked-item" key={item.id}>
+          <div className="jira-linked-copy">
+            <strong>{item.jira.issueKey} · {item.jira.summary || 'Summary not returned'}</strong>
+            <span>{displayId(item.id)} · {item.title}</span>
+            <div className="jira-linked-meta">
+              <span>Status: {item.jira.status || 'Not returned'}</span>
+              <span>Assignee: {item.jira.assignee || 'Unassigned / not returned'}</span>
+              <span>Priority: {item.jira.priority || 'Not returned'}</span>
+              <span>Due: {item.jira.dueDate || 'Not returned'}</span>
+              <span>Last sync: {formatJiraTimestamp(item.evidenceLastChecked)}</span>
+            </div>
+          </div>
+          <div className="jira-linked-actions">
+            <button type="button" className="table-action" onClick={() => onView(item)}>Details</button>
+            <button type="button" className="table-action" onClick={() => onSync(item)} disabled={Boolean(busy)}>{busy?.id === item.id && busy.action === 'sync' ? 'Syncing…' : 'Sync'}</button>
+            <button type="button" className="table-action danger-link" onClick={() => onUnlink(item)} disabled={Boolean(busy)}>{busy?.id === item.id && busy.action === 'unlink' ? 'Unlinking…' : 'Unlink'}</button>
+          </div>
+          {error?.id === item.id && selected?.id !== item.id && <div className="form-error" role="alert">{error.message}</div>}
+        </article>)}
+      </section>
+    </div>
+  </>;
 }
 
 function ApprovalHistory({ history }) {
@@ -868,7 +1130,7 @@ function Ledger({ items, query, setQuery, status, setStatus, risk, setRisk, onCr
       <select value={status} onChange={e => setStatus(e.target.value)}><option>All statuses</option>{statusOptions.map(x => <option key={x}>{x}</option>)}</select>
       <select value={risk} onChange={e => setRisk(e.target.value)}><option>All risks</option>{Object.keys(RISK_TO_API).map(x => <option key={x}>{x}</option>)}</select><button className="secondary-button" onClick={() => { setQuery(''); setStatus('All statuses'); setRisk('All risks'); }}>Reset</button></div>
       <div className="table-meta"><span>{items.length} commitments</span><span>Forge storage · Sorted by creation date</span></div>
-      <div className="table-wrap"><table><thead><tr><th>COMMITMENT</th><th>CUSTOMER / DEAL</th><th>OWNER</th><th>DUE DATE</th><th>STATUS</th><th>RISK</th><th>ACTIONS</th></tr></thead><tbody>{items.map(x => <tr key={x.id}><td><div className="commitment-cell"><strong>{x.title}</strong><span>{displayId(x.id)} · {x.category}</span></div></td><td><div className="customer-cell"><strong>{x.customer}</strong><span>{x.deal || '—'}</span></div></td><td>{x.owner}</td><td>{x.due ? new Date(`${x.due}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</td><td><Status value={x.status} /></td><td><Risk value={x.risk} /></td><td><div className="row-actions"><button className="table-action" onClick={() => onView(x)}>View</button><button className="table-action" onClick={() => onEdit(x)}>Edit</button><button className="table-action danger-link" onClick={() => onDelete(x)} disabled={deletingId === x.id}>{deletingId === x.id ? 'Deleting…' : 'Delete'}</button></div></td></tr>)}</tbody></table>{items.length === 0 && <div className="empty-state">{query || status !== 'All statuses' || risk !== 'All risks' ? 'No commitments match these filters.' : 'No commitments have been created yet. Select “New commitment” to add one.'}</div>}</div>
+      <div className="table-wrap"><table><thead><tr><th>COMMITMENT</th><th>CUSTOMER / DEAL</th><th>OWNER</th><th>DUE DATE</th><th>STATUS</th><th>RISK</th><th>ACTIONS</th></tr></thead><tbody>{items.map(x => <tr key={x.id}><td><div className="commitment-cell"><strong>{x.title}</strong><span>{displayId(x.id)} · {x.category}{x.jira?.issueKey ? ` · Jira ${x.jira.issueKey}` : ''}</span></div></td><td><div className="customer-cell"><strong>{x.customer}</strong><span>{x.deal || '—'}</span></div></td><td>{x.owner}</td><td>{x.due ? new Date(`${x.due}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}</td><td><Status value={x.status} /></td><td><Risk value={x.risk} /></td><td><div className="row-actions"><button className="table-action" onClick={() => onView(x)}>View</button><button className="table-action" onClick={() => onEdit(x)}>Edit</button><button className="table-action danger-link" onClick={() => onDelete(x)} disabled={deletingId === x.id}>{deletingId === x.id ? 'Deleting…' : 'Delete'}</button></div></td></tr>)}</tbody></table>{items.length === 0 && <div className="empty-state">{query || status !== 'All statuses' || risk !== 'All risks' ? 'No commitments match these filters.' : 'No commitments have been created yet. Select “New commitment” to add one.'}</div>}</div>
       <div className="table-footer">Showing {items.length} stored records <span>Records are retrieved from Forge Custom Entity Store.</span></div>
     </div>
   </>;
@@ -951,6 +1213,20 @@ function Risks({ items, onReassess, reassessingId }) {
                   </strong>
                   <p>{assessment.summary}</p>
                 </div>
+
+                {item.jira?.issueKey && (
+                  <div className="risk-jira-evidence">
+                    <div className="risk-jira-head"><strong>Jira {item.jira.issueKey}</strong><span className={`status-pill ${item.jira.blocked ? 'red' : 'blue'}`}>{item.jira.blocked ? 'Blocked signal' : 'No blocking signal'}</span></div>
+                    <p>{item.jira.summary || 'Summary not returned'}</p>
+                    <div className="risk-jira-facts">
+                      <span>Status: {item.jira.status || 'Not returned'}</span>
+                      <span>Assignee: {item.jira.assignee || 'Unassigned / not returned'}</span>
+                      <span>Priority: {item.jira.priority || 'Not returned'}</span>
+                      <span>Jira due: {item.jira.dueDate || 'Not returned'}</span>
+                      <span>Last sync: {formatJiraTimestamp(item.evidenceLastChecked)}</span>
+                    </div>
+                  </div>
+                )}
 
                 {assessment.factors.map(factor => (
                   <div

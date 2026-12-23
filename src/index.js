@@ -15,6 +15,12 @@ import {
   authorizeApprovalDecision,
   recordApprovalDecision as persistApprovalDecision,
 } from './intelligence/approval';
+import {
+  assertNoClientJiraSnapshot,
+  linkJiraIssue as linkJiraIssueRecord,
+  syncJiraIssue as syncJiraIssueRecord,
+  unlinkJiraIssue as unlinkJiraIssueRecord,
+} from './intelligence/jira';
 import { rankHistoricalCommitments } from './intelligence/similarity';
 import { backfillCommitmentEmbeddings } from './intelligence/backfill';
 import {
@@ -160,6 +166,19 @@ async function saveAssessment(commitment, existingRecord) {
     riskAssessment: assessment,
     riskAssessmentHistory: history,
   };
+}
+
+// STAGE 2: AUTHENTICATED JIRA ISSUE READ
+//
+// The issue key is validated by src/intelligence/jira.js before this callback
+// is invoked. Forge's route tag then protects the interpolated path segment,
+// and asUser() ensures the read uses the invoking user's Jira permissions
+// rather than the app's identity. The fields list deliberately excludes custom
+// fields: blocked evidence is derived only from status, labels and issue links.
+async function requestJiraIssueAsUser(issueKey) {
+  return asUser().requestJira(
+    route`/rest/api/3/issue/${issueKey}?fields=summary,status,assignee,duedate,priority,resolution,labels,issuelinks`
+  );
 }
 
 // CREATE COMMITMENT
@@ -354,6 +373,64 @@ resolver.define('recordApprovalDecision', async (req) => {
     reason: payload.reason,
     actorAccountId: actor.accountId,
     recalculateRisk: (record, existing) => saveAssessment(record, existing),
+  });
+
+  return publicCommitment(updated);
+});
+
+// STAGE 2: JIRA ISSUE LINKING, SYNCHRONIZATION AND UNLINKING
+//
+// These resolvers never accept Jira evidence from the browser. The request
+// payload may only identify the commitment and (for linking) the issue key. The
+// Jira issue itself is always read server-side as the invoking user through
+// asUser().requestJira. Risk is recalculated with the existing saveAssessment
+// path, so the production rule engine remains the single scoring authority.
+resolver.define('linkJiraIssue', async (req) => {
+  const payload = getPayload(req);
+  assertNoClientJiraSnapshot(payload);
+
+  const id = validateId(payload.id);
+  const issueKey = payload.issueKey ?? payload.jiraIssueKey;
+  const updated = await linkJiraIssueRecord({
+    commitmentStore: commitments,
+    id,
+    issueKey,
+    requestJira: requestJiraIssueAsUser,
+    recalculateRisk: (record, existing) => saveAssessment(record, existing),
+    clientPayload: payload,
+  });
+
+  return publicCommitment(updated);
+});
+
+resolver.define('syncJiraIssue', async (req) => {
+  const payload = getPayload(req);
+  assertNoClientJiraSnapshot(payload);
+
+  const id = validateId(payload.id);
+  const updated = await syncJiraIssueRecord({
+    commitmentStore: commitments,
+    id,
+    requestJira: requestJiraIssueAsUser,
+    recalculateRisk: (record, existing) => saveAssessment(record, existing),
+    clientPayload: payload,
+  });
+
+  return publicCommitment(updated);
+});
+
+resolver.define('unlinkJiraIssue', async (req) => {
+  const payload = getPayload(req);
+  assertNoClientJiraSnapshot(payload);
+
+  const id = validateId(payload.id);
+  const updated = await unlinkJiraIssueRecord({
+    commitmentStore: commitments,
+    auditEventStore: auditEvents,
+    id,
+    recalculateRisk: (record, existing) => saveAssessment(record, existing),
+    actorAccountId: req?.context?.accountId,
+    clientPayload: payload,
   });
 
   return publicCommitment(updated);
