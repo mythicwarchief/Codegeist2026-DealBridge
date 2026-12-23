@@ -4,6 +4,11 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { compareDirectoryToManifest } from './phase3-artifact-integrity.mjs';
+import {
+  AGENT_PROMPT_REPOSITORY_PATH,
+  resolveAgentPromptFromManifest,
+  verifyAgentResourceArtifact,
+} from './phase3-agent-resource.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const artifactRoot = path.resolve(process.env.PHASE3_ARTIFACT_DIR || path.join(repoRoot, 'phase3-arm64-package'));
@@ -106,6 +111,7 @@ const integrity = JSON.parse(integrityText);
 assert(integrity.schemaVersion === 1, 'Unsupported artifact integrity manifest version.');
 assert(integrity.directories.function.root === 'phase3-arm64-package/function', 'Integrity manifest function root does not match the Forge package path.');
 assert(integrity.directories.ui.root === 'phase3-arm64-package/resources/main', 'Integrity manifest UI root does not match the Forge resource path.');
+assert(integrity.directories.agent?.root === 'phase3-arm64-package/resource/agent', 'Integrity manifest Agent resource root does not match the Forge prompt resource path.');
 assert(report.integrityManifest?.file === path.basename(integrityPath), 'Candidate report does not reference the expected integrity manifest.');
 assert(report.integrityManifest.sha256 === createHash('sha256').update(integrityText).digest('hex'), 'Integrity manifest SHA-256 differs from the candidate report.');
 assert(report.unresolvedDirectRuntimeModules.length === 0 && report.unresolvedModulesAfterMetadataPruning.length === 0, 'Candidate report records unresolved runtime modules.');
@@ -137,6 +143,36 @@ const uiInventory = await verifyDirectory(
 
 assert(await fs.stat(path.join(functionRoot, 'index.js')).then((stat) => stat.size > 0), 'Resolver bundle is missing or empty.');
 assert(await fs.stat(path.join(uiRoot, 'index.html')).then((stat) => stat.size > 0), 'Custom UI index.html is missing or empty.');
+
+const agentInventory = await verifyAgentResourceArtifact({
+  candidateRoot: artifactRoot,
+  integrity,
+  manifestText,
+});
+assert(
+  agentInventory.promptPath === 'resource/agent/prompts/dealbridge-agent-prompt.txt',
+  `Candidate Agent prompt path does not match the manifest resource declaration: ${agentInventory.promptPath}`,
+);
+assert(
+  Number.isInteger(report.agentResourceFiles) &&
+    report.agentResourceFiles === agentInventory.fileCount,
+  `Agent resource file count differs from candidate report: expected ${report.agentResourceFiles}, found ${agentInventory.fileCount}.`,
+);
+assert(
+  Number.isInteger(report.agentResourceBytes) &&
+    report.agentResourceBytes === agentInventory.bytes,
+  `Agent resource byte count differs from candidate report: expected ${report.agentResourceBytes}, found ${agentInventory.bytes}.`,
+);
+const [repositoryPrompt, candidatePrompt] = await Promise.all([
+  fs.readFile(
+    resolveAgentPromptFromManifest(manifestText, repoRoot).promptFilePath,
+  ),
+  fs.readFile(path.join(artifactRoot, agentInventory.promptPath)),
+]);
+assert(
+  repositoryPrompt.equals(candidatePrompt),
+  `Candidate Agent prompt differs from the repository prompt resource: ${AGENT_PROMPT_REPOSITORY_PATH}`,
+);
 
 const requiredModules = ['@forge/api', '@forge/kvs', '@forge/llm', '@forge/resolver', '@huggingface/transformers', 'onnxruntime-node', 'sharp'];
 const candidateRequire = createRequire(path.join(functionRoot, 'index.js'));
@@ -182,13 +218,16 @@ assert(modelSize.fileCount === integrity.model.fileCount && modelSize.bytes === 
 assert(modelFingerprint === integrity.model.treeSha256 && modelFingerprint === report.modelAssetTreeSha256, 'Packaged model assets differ from the recorded SHA-256 fingerprint.');
 
 const packageEntries = await fs.readdir(artifactRoot);
-const expectedRootEntries = ['function', 'resources'];
+const expectedRootEntries = ['function', 'resource', 'resources'];
 assert(JSON.stringify(packageEntries.sort()) === JSON.stringify(expectedRootEntries.sort()), `Artifact root contains unexpected or missing entries: ${packageEntries.join(', ')}.`);
 const resourceEntries = await fs.readdir(path.join(artifactRoot, 'resources'));
 assert(resourceEntries.length === 1 && resourceEntries[0] === 'main', `Artifact resources contain unexpected or missing entries: ${resourceEntries.join(', ')}.`);
+const agentRootEntries = await fs.readdir(path.join(artifactRoot, 'resource'));
+assert(agentRootEntries.length === 1 && agentRootEntries[0] === 'agent', `Artifact resource directory contains unexpected or missing entries: ${agentRootEntries.join(', ')}.`);
 
 const manifestBytes = Buffer.byteLength(manifestText);
-const measuredAppPayloadBytes = functionInventory.bytes + uiInventory.bytes + manifestBytes;
+const measuredAppPayloadBytes =
+  functionInventory.bytes + uiInventory.bytes + agentInventory.bytes + manifestBytes;
 assert(measuredAppPayloadBytes === report.measuredAppPayloadBytes, `Restored candidate payload differs from its report: expected ${report.measuredAppPayloadBytes}, found ${measuredAppPayloadBytes}.`);
 assert(report.withinForge100MB && measuredAppPayloadBytes < 100_000_000, `Restored candidate exceeds the 100,000,000-byte Forge limit: ${measuredAppPayloadBytes}.`);
 
@@ -202,6 +241,11 @@ console.log(JSON.stringify({
   uiFiles: uiInventory.fileCount,
   uiBytes: uiInventory.bytes,
   uiHiddenFiles: integrity.directories.ui.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))).length,
+  agentPath: agentInventory.resourcePath,
+  agentPromptPath: agentInventory.promptPath,
+  agentFiles: agentInventory.fileCount,
+  agentBytes: agentInventory.bytes,
+  agentHiddenFiles: integrity.directories.agent.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))).length,
   runtimeModulesResolved: requiredModules,
   modelFiles: modelSize.fileCount,
   modelBytes: modelSize.bytes,

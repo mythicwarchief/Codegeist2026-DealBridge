@@ -7,9 +7,161 @@ modules:
         function: resolver
       title: DealBridge
 
+  rovo:agent:
+    - key: dealbridge-commitment-advisor
+      name: DealBridge Commitment Advisor
+      description: >-
+        An AI assistant for investigating business commitments, explaining
+        delivery risk, comparing historical outcomes, and summarizing portfolio
+        exposure using verified DealBridge and Jira evidence.
+      prompt: resource:agent-resource;prompts/dealbridge-agent-prompt.txt
+      conversationStarters:
+        - Investigate a high-risk commitment.
+        - Explain why a commitment is at risk.
+        - Find commitments with blocked Jira issues.
+        - Find similar historical commitments.
+        - Summarize the current commitment portfolio.
+      actions:
+        - dealbridge-list-commitments
+        - dealbridge-investigate-commitment
+        - dealbridge-explain-risk
+        - dealbridge-find-similar-commitments
+        - dealbridge-summarize-portfolio-risk
+
+  action:
+    - key: dealbridge-list-commitments
+      name: List DealBridge commitments
+      function: listCommitments
+      actionVerb: GET
+      description: >-
+        List stored DealBridge commitments with optional status, risk level,
+        Jira-link, overdue and due-date filters. Read-only, paginated, and
+        requires Jira administrator permission.
+      inputs:
+        status:
+          title: Status
+          type: string
+          required: false
+          description: Optional commitment status filter.
+        riskLevel:
+          title: Risk level
+          type: string
+          required: false
+          description: Optional risk level filter (unassessed, low, medium, high or critical).
+        hasJiraLink:
+          title: Has Jira link
+          type: boolean
+          required: false
+          description: When set, return only commitments with or without a linked Jira issue.
+        overdue:
+          title: Overdue
+          type: boolean
+          required: false
+          description: When set, return only overdue or not-overdue active commitments.
+        dueFrom:
+          title: Due from
+          type: string
+          required: false
+          description: Inclusive start of the promised due-date range in YYYY-MM-DD format.
+        dueTo:
+          title: Due to
+          type: string
+          required: false
+          description: Inclusive end of the promised due-date range in YYYY-MM-DD format.
+        pageSize:
+          title: Page size
+          type: integer
+          required: false
+          description: Number of records to return (default 20, maximum 25).
+        cursor:
+          title: Cursor
+          type: string
+          required: false
+          description: Opaque continuation cursor returned by a previous list call.
+
+    - key: dealbridge-investigate-commitment
+      name: Investigate a DealBridge commitment
+      function: investigateCommitment
+      actionVerb: GET
+      description: >-
+        Investigate one stored DealBridge commitment using stored evidence only:
+        risk factors, missing information, Jira snapshot, closure and approval
+        history. Read-only; no Jira refresh; requires Jira administrator permission.
+      inputs:
+        commitmentId:
+          title: Commitment ID
+          type: string
+          required: true
+          description: The DealBridge commitment ID to investigate.
+
+    - key: dealbridge-explain-risk
+      name: Explain DealBridge commitment risk
+      function: explainRisk
+      actionVerb: GET
+      description: >-
+        Explain one stored DealBridge commitment's risk using the production risk
+        engine and stored evidence only, separating missing or stale evidence from
+        risk factors. Read-only; requires Jira administrator permission.
+      inputs:
+        commitmentId:
+          title: Commitment ID
+          type: string
+          required: true
+          description: The DealBridge commitment ID whose risk should be explained.
+
+    - key: dealbridge-find-similar-commitments
+      name: Find similar DealBridge commitments
+      function: findSimilarCommitments
+      actionVerb: GET
+      description: >-
+        Find up to five similar completed DealBridge commitments using the existing
+        stored embeddings and similarity implementation. Read-only; never generates
+        or backfills embeddings; requires Jira administrator permission.
+      inputs:
+        commitmentId:
+          title: Commitment ID
+          type: string
+          required: true
+          description: The DealBridge commitment ID to use as the similarity query.
+        limit:
+          title: Limit
+          type: integer
+          required: false
+          description: Maximum number of matches to return (default 5, maximum 5).
+
+    - key: dealbridge-summarize-portfolio-risk
+      name: Summarize DealBridge portfolio risk
+      function: summarizePortfolioRisk
+      actionVerb: GET
+      description: >-
+        Summarize stored DealBridge portfolio risk with bounded pagination: status
+        and risk counts, overdue, due soon, Jira links, blockers, stale evidence and
+        missing information. Explicitly partial when bounded; requires Jira administrator permission.
+      inputs:
+        maxPages:
+          title: Maximum pages
+          type: integer
+          required: false
+          description: Maximum storage pages to scan (default 5, maximum 10). The result is partial if more pages remain.
+        pageSize:
+          title: Page size
+          type: integer
+          required: false
+          description: Records per storage page (default 100, maximum 100).
+
   function:
     - key: resolver
       handler: index.handler
+    - key: listCommitments
+      handler: index.listCommitments
+    - key: investigateCommitment
+      handler: index.investigateCommitment
+    - key: explainRisk
+      handler: index.explainRisk
+    - key: findSimilarCommitments
+      handler: index.findSimilarCommitments
+    - key: summarizePortfolioRisk
+      handler: index.summarizePortfolioRisk
 
   llm:
     - key: dealbridge-llm
@@ -20,6 +172,8 @@ resources:
   - key: main
     path: phase3-arm64-package/resources/main
     bundler: manual@2026
+  - key: agent-resource
+    path: resource/agent
 
 permissions:
   scopes:

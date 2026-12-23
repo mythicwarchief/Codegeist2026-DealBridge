@@ -35,6 +35,7 @@ import {
   createEmptyCounters,
   normalizeGeneratedAt,
 } from './intelligence/trainingData';
+import { createRovoCapabilityHandlers } from './intelligence/rovoCapabilities';
 
 const resolver = new Resolver();
 const commitments = kvs.entity('commitment');
@@ -533,9 +534,19 @@ async function callerIsJiraAdministrator() {
   const response = await asUser().requestJira(
     route`/rest/api/3/mypermissions?permissions=ADMINISTER`
   );
-  if (!response.ok) {
-    throw new Error(`Jira permission check returned HTTP ${response.status}.`);
+
+  // Fail closed on any malformed response. A response is only acceptable when
+  // Forge reports success explicitly, includes a JSON parser, and Jira says the
+  // invoking user holds ADMINISTER with the literal boolean true.
+  if (!response || typeof response !== 'object' || response.ok !== true) {
+    throw new Error(
+      `Jira permission check returned HTTP ${response?.status ?? 'unknown'}.`
+    );
   }
+  if (typeof response.json !== 'function') {
+    throw new Error('Jira permission check returned an invalid response.');
+  }
+
   const body = await response.json();
   const decision = body?.permissions?.ADMINISTER?.havePermission;
   return decision === true;
@@ -680,5 +691,23 @@ resolver.define('extractCommitment', async (req) => {
 
   return result;
 });
+
+// STAGE 3: READ-ONLY ROVO CAPABILITY HANDLERS
+//
+// The manifest action modules reference these exports as `index.<name>`.
+// Each handler keeps the native Forge `(payload, context)` signature, reads the
+// invoking identity only from context.principal.accountId and verifies Jira
+// ADMINISTER permission before reading storage. Nothing here writes to storage.
+const rovoHandlers = createRovoCapabilityHandlers({
+  commitmentStore: commitments,
+  checkGlobalAdmin: callerIsJiraAdministrator,
+  now: () => new Date(),
+});
+
+export const listCommitments = rovoHandlers.listCommitments;
+export const investigateCommitment = rovoHandlers.investigateCommitment;
+export const explainRisk = rovoHandlers.explainRisk;
+export const findSimilarCommitments = rovoHandlers.findSimilarCommitments;
+export const summarizePortfolioRisk = rovoHandlers.summarizePortfolioRisk;
 
 export const handler = resolver.getDefinitions();

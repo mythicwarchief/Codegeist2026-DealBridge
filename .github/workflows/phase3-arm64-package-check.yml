@@ -10,11 +10,13 @@ on:
       - 'manifest.yml'
       - 'package.json'
       - 'package-lock.json'
+      - 'resource/**'
       - 'src/**'
       - 'static/hello-world/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
       - 'scripts/verify-phase3-arm64-artifact.mjs'
+      - 'scripts/phase3-agent-resource.mjs'
       - 'scripts/phase3-artifact-integrity.mjs'
       - 'scripts/phase3-artifact-integrity.test.mjs'
 
@@ -24,11 +26,13 @@ on:
       - 'manifest.yml'
       - 'package.json'
       - 'package-lock.json'
+      - 'resource/**'
       - 'src/**'
       - 'static/hello-world/**'
       - 'scripts/phase3-arm64-verify.mjs'
       - 'scripts/build-phase3-arm64-candidate.mjs'
       - 'scripts/verify-phase3-arm64-artifact.mjs'
+      - 'scripts/phase3-agent-resource.mjs'
       - 'scripts/phase3-artifact-integrity.mjs'
       - 'scripts/phase3-artifact-integrity.test.mjs'
 
@@ -102,6 +106,7 @@ jobs:
           const root = path.resolve('phase3-arm64-package');
           const expectedRootEntries = new Set([
             'function',
+            'resource',
             'resources'
           ]);
           const forbiddenNames = new Set([
@@ -172,6 +177,15 @@ jobs:
           if (uiResourceEntries.length !== 1 || uiResourceEntries[0] !== 'main') {
             throw new Error(`Unexpected Custom UI resource layout: ${uiResourceEntries.join(', ')}`);
           }
+          const agentResourceEntries = fs.readdirSync(path.join(root, 'resource'));
+          if (agentResourceEntries.length !== 1 || agentResourceEntries[0] !== 'agent') {
+            throw new Error(`Unexpected Rovo Agent resource layout: ${agentResourceEntries.join(', ')}`);
+          }
+          const agentPromptPath = path.join(root, 'resource', 'agent', 'prompts', 'dealbridge-agent-prompt.txt');
+          const agentPromptStat = fs.statSync(agentPromptPath, { throwIfNoEntry: false });
+          if (!agentPromptStat?.isFile() || agentPromptStat.size === 0) {
+            throw new Error('The staged Rovo Agent prompt resource is missing or empty: resource/agent/prompts/dealbridge-agent-prompt.txt');
+          }
 
           walk(root);
 
@@ -182,7 +196,7 @@ jobs:
             );
           }
 
-          console.log(`Candidate secret-file inspection passed; inspected ${hiddenFileCount} hidden files in the staged function/UI tree.`);
+          console.log(`Candidate secret-file inspection passed; inspected ${hiddenFileCount} hidden files in the staged function/UI/Agent resource tree.`);
           NODE
 
       - name: Validate Forge manifest and assembled package

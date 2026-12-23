@@ -6,6 +6,12 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { normalizeNpmBinLaunchers } from './phase3-artifact-integrity.mjs';
+import {
+  AGENT_INTEGRITY_ROOT,
+  AGENT_PROMPT_CANDIDATE_PATH,
+  AGENT_PROMPT_REPOSITORY_PATH,
+  stageAgentResource,
+} from './phase3-agent-resource.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outputDirectory = path.resolve(process.env.PHASE3_CANDIDATE_DIR || path.join(repoRoot, 'phase3-arm64-package', 'function'));
@@ -341,6 +347,24 @@ await fs.cp(uiResourcePath, artifactUiResourcePath, { recursive: true });
 const uiEntryPoint = path.join(artifactUiResourcePath, 'index.html');
 assert((await fs.stat(uiEntryPoint).catch(() => null))?.isFile(), 'The candidate Custom UI resource is missing index.html.');
 
+// Stage the complete Rovo Agent prompt resource using the path declared in
+// manifest.yml. The candidate keeps the repository-relative path
+// `resource/agent/**`, so its manifest resource declaration resolves inside
+// the candidate and the prompt is covered by integrity verification, size
+// measurement, and secret scanning.
+const stagedAgentResource = await stageAgentResource({
+  sourceRoot: repoRoot,
+  candidateRoot: artifactRoot,
+  manifestText: manifestSource,
+});
+const agentResourcePath = stagedAgentResource.candidateResolution.resourceRoot;
+assert(
+  stagedAgentResource.candidateFile === AGENT_PROMPT_CANDIDATE_PATH.slice(
+    'phase3-arm64-package/'.length,
+  ),
+  `The Agent prompt was not staged at the expected relative path: ${stagedAgentResource.candidateFile}`,
+);
+
 const runtimePackage = {
   name: 'dealbridge-forge-manual-arm64-candidate',
   private: true,
@@ -486,16 +510,23 @@ const modelAssets = await directoryBytes(path.join(outputDirectory, modelRelativ
 const productionDependencies = await directoryBytes(path.join(outputDirectory, 'node_modules'));
 const candidateFiles = await directoryBytes(outputDirectory);
 const uiResource = await directoryBytes(artifactUiResourcePath);
+const agentResource = await directoryBytes(agentResourcePath);
 const manifestBytes = (await fs.stat(path.join(repoRoot, 'manifest.yml'))).size;
-const measuredAppPayloadBytes = candidateFiles.bytes + uiResource.bytes + manifestBytes;
-const measuredAppPayloadFiles = candidateFiles.files + uiResource.files + 1;
+const measuredAppPayloadBytes =
+  candidateFiles.bytes + uiResource.bytes + agentResource.bytes + manifestBytes;
+const measuredAppPayloadFiles =
+  candidateFiles.files + uiResource.files + agentResource.files + 1;
 const functionIntegrity = await directoryIntegrity(outputDirectory);
 const uiIntegrity = await directoryIntegrity(artifactUiResourcePath);
+const agentIntegrity = await directoryIntegrity(agentResourcePath);
 assert(
-  functionIntegrity.symbolicLinks.length === 0 && uiIntegrity.symbolicLinks.length === 0,
+  functionIntegrity.symbolicLinks.length === 0 &&
+    uiIntegrity.symbolicLinks.length === 0 &&
+    agentIntegrity.symbolicLinks.length === 0,
   `Normalize all package symlinks before integrity generation; remaining: ${[
     ...functionIntegrity.symbolicLinks.map((link) => `function/${link.path}`),
     ...uiIntegrity.symbolicLinks.map((link) => `resources/main/${link.path}`),
+    ...agentIntegrity.symbolicLinks.map((link) => `resource/agent/${link.path}`),
   ].join(', ')}`,
 );
 assert(
@@ -505,6 +536,14 @@ assert(
 assert(
   uiIntegrity.fileCount === uiResource.files && uiIntegrity.bytes === uiResource.bytes,
   'Custom UI integrity inventory does not match the measured UI resource.',
+);
+assert(
+  agentIntegrity.fileCount === agentResource.files && agentIntegrity.bytes === agentResource.bytes,
+  'Agent resource integrity inventory does not match the measured Agent prompt resource.',
+);
+assert(
+  agentIntegrity.files.some((file) => file.path === 'prompts/dealbridge-agent-prompt.txt'),
+  `The Agent prompt is missing from the candidate integrity inventory: ${AGENT_PROMPT_REPOSITORY_PATH}`,
 );
 const integrityManifest = {
   schemaVersion: 1,
@@ -520,6 +559,12 @@ const integrityManifest = {
       ...uiIntegrity,
       hiddenFiles: uiIntegrity.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))),
       hiddenSymbolicLinks: uiIntegrity.symbolicLinks.filter((link) => link.path.split('/').some((segment) => segment.startsWith('.'))),
+    },
+    agent: {
+      root: AGENT_INTEGRITY_ROOT,
+      ...agentIntegrity,
+      hiddenFiles: agentIntegrity.files.filter((file) => file.path.split('/').some((segment) => segment.startsWith('.'))),
+      hiddenSymbolicLinks: agentIntegrity.symbolicLinks.filter((link) => link.path.split('/').some((segment) => segment.startsWith('.'))),
     },
   },
   model: {
@@ -567,13 +612,17 @@ const report = {
   functionCandidateFiles: candidateFiles.files,
   uiResourceBytes: uiResource.bytes,
   uiResourceFiles: uiResource.files,
+  agentResourceRoot: AGENT_INTEGRITY_ROOT,
+  agentPromptPath: AGENT_PROMPT_CANDIDATE_PATH,
+  agentResourceBytes: agentResource.bytes,
+  agentResourceFiles: agentResource.files,
   manifestBytes,
   measuredAppPayloadBytes,
   measuredAppPayloadFiles,
   withinForge100MB: measuredAppPayloadBytes <= 100_000_000,
   integrityManifest: { file: path.basename(integrityManifestPath), bytes: Buffer.byteLength(integrityManifestText), sha256: integrityManifestSha256 },
   modelAssetTreeSha256: candidateModelFingerprint.sha256,
-  sizeMeasurementNote: 'Measured filesystem payload: manual function directory + built UI resource + unchanged manifest; excludes Forge archive metadata and is not a Forge-produced package size.',
+  sizeMeasurementNote: 'Measured filesystem payload: manual function directory + built UI resource + staged Agent prompt resource + unchanged manifest; excludes Forge archive metadata and is not a Forge-produced package size.',
   candidatePath: outputDirectory,
   artifactRoot,
 };

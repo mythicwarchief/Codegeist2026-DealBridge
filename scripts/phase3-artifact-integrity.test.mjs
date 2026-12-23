@@ -6,6 +6,81 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createFileManifest, compareDirectoryToManifest, normalizeNpmBinLaunchers } from './phase3-artifact-integrity.mjs';
+import {
+  AGENT_INTEGRITY_ROOT,
+  AGENT_PROMPT_REPOSITORY_PATH,
+  assertAgentResourceIntegrityManifest,
+  resolveAgentPromptFromManifest,
+  stageAgentResource,
+  verifyAgentResourceArtifact,
+} from './phase3-agent-resource.mjs';
+
+const validAgentManifestText = `modules:
+  rovo:agent:
+    - key: test-commitment-advisor
+      name: Test Commitment Advisor
+      prompt: resource:agent-resource;prompts/dealbridge-agent-prompt.txt
+      conversationStarters:
+        - Test starter.
+      actions: []
+resources:
+  - key: agent-resource
+    path: resource/agent
+`;
+
+async function agentPackagingFixture(
+  t,
+  {
+    includeResourceDirectory = true,
+    includePrompt = true,
+    promptContent = 'Test Rovo Agent prompt.\n',
+    manifestText = validAgentManifestText,
+  } = {},
+) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dealbridge-agent-package-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'repository');
+  const candidateRoot = path.join(root, 'phase3-arm64-package');
+  const sourceResourceRoot = path.join(sourceRoot, 'resource', 'agent');
+  const promptRelativePath = path.join(
+    'prompts',
+    'dealbridge-agent-prompt.txt',
+  );
+  if (includeResourceDirectory) {
+    await fs.mkdir(path.dirname(path.join(sourceResourceRoot, promptRelativePath)), {
+      recursive: true,
+    });
+    await fs.writeFile(path.join(sourceResourceRoot, 'resource-note.txt'), 'resource metadata\n');
+  }
+  if (includeResourceDirectory && includePrompt) {
+    await fs.writeFile(path.join(sourceResourceRoot, promptRelativePath), promptContent);
+  }
+  return {
+    root,
+    sourceRoot,
+    candidateRoot,
+    sourceResourceRoot,
+    promptRelativePath,
+    promptContent,
+    manifestText,
+  };
+}
+
+async function createAgentIntegrity(candidateRoot) {
+  const resourceRoot = path.join(candidateRoot, 'resource', 'agent');
+  const manifest = await createFileManifest(resourceRoot);
+  return {
+    resourceRoot,
+    integrity: {
+      directories: {
+        agent: {
+          root: AGENT_INTEGRITY_ROOT,
+          ...manifest,
+        },
+      },
+    },
+  };
+}
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'dealbridge-integrity-'));
@@ -213,4 +288,202 @@ test('fails when an expected npm CLI launcher is missing', async (t) => {
     normalizeNpmBinLaunchers(fixture.candidate, fixture.source),
     /Expected npm CLI launcher is missing: node_modules\/\.bin\/yaml/,
   );
+});
+
+test('stages the complete Rovo Agent prompt resource at its manifest-relative candidate path', async (t) => {
+  const fixture = await agentPackagingFixture(t);
+  const staged = await stageAgentResource({
+    sourceRoot: fixture.sourceRoot,
+    candidateRoot: fixture.candidateRoot,
+    manifestText: fixture.manifestText,
+  });
+
+  assert.equal(staged.candidateFile, AGENT_PROMPT_REPOSITORY_PATH);
+  const candidatePromptPath = path.join(
+    fixture.candidateRoot,
+    'resource',
+    'agent',
+    fixture.promptRelativePath,
+  );
+  assert.equal(staged.candidateResolution.promptFilePath, candidatePromptPath);
+  assert.equal(await fs.readFile(candidatePromptPath, 'utf8'), fixture.promptContent);
+  assert.equal(
+    await fs.readFile(path.join(staged.candidateResolution.resourceRoot, 'resource-note.txt'), 'utf8'),
+    'resource metadata\n',
+  );
+  assert.equal(
+    resolveAgentPromptFromManifest(fixture.manifestText, fixture.candidateRoot).promptFilePath,
+    candidatePromptPath,
+  );
+
+  const { integrity } = await createAgentIntegrity(fixture.candidateRoot);
+  const verified = await verifyAgentResourceArtifact({
+    candidateRoot: fixture.candidateRoot,
+    integrity,
+    manifestText: fixture.manifestText,
+  });
+  assert.equal(verified.promptPath, AGENT_PROMPT_REPOSITORY_PATH);
+  assert.equal(verified.fileCount, 2);
+  assert.ok(verified.files.some((file) => file.path === 'prompts/dealbridge-agent-prompt.txt'));
+});
+
+test('fails packaging when the Rovo Agent prompt file is absent', async (t) => {
+  const fixture = await agentPackagingFixture(t, { includePrompt: false });
+  await assert.rejects(
+    stageAgentResource({
+      sourceRoot: fixture.sourceRoot,
+      candidateRoot: fixture.candidateRoot,
+      manifestText: fixture.manifestText,
+    }),
+    /Agent prompt resource is missing or empty/,
+  );
+});
+
+test('fails packaging when the Rovo Agent resource directory is absent', async (t) => {
+  const fixture = await agentPackagingFixture(t, { includeResourceDirectory: false });
+  await assert.rejects(
+    stageAgentResource({
+      sourceRoot: fixture.sourceRoot,
+      candidateRoot: fixture.candidateRoot,
+      manifestText: fixture.manifestText,
+    }),
+    /Agent resource directory is missing/,
+  );
+});
+
+test('fails when the manifest references an unresolved Agent prompt resource', async (t) => {
+  const manifestText = validAgentManifestText.replace(
+    'resource:agent-resource;prompts/dealbridge-agent-prompt.txt',
+    'resource:missing-resource;prompts/dealbridge-agent-prompt.txt',
+  );
+  const fixture = await agentPackagingFixture(t, { manifestText });
+  assert.throws(
+    () => resolveAgentPromptFromManifest(manifestText, fixture.sourceRoot),
+    /undeclared or duplicate resource: missing-resource/,
+  );
+  await assert.rejects(
+    stageAgentResource({
+      sourceRoot: fixture.sourceRoot,
+      candidateRoot: fixture.candidateRoot,
+      manifestText,
+    }),
+    /undeclared or duplicate resource: missing-resource/,
+  );
+});
+
+test('fails packaging when the manifest Agent prompt path is incorrect', async (t) => {
+  const manifestText = validAgentManifestText.replace(
+    'resource:agent-resource;prompts/dealbridge-agent-prompt.txt',
+    'resource:agent-resource;prompts/wrong-agent-prompt.txt',
+  );
+  const fixture = await agentPackagingFixture(t, { manifestText });
+  await assert.rejects(
+    stageAgentResource({
+      sourceRoot: fixture.sourceRoot,
+      candidateRoot: fixture.candidateRoot,
+      manifestText,
+    }),
+    /Agent prompt resource is missing or empty/,
+  );
+});
+
+test('fails verification when the Agent prompt is excluded from the integrity manifest', async (t) => {
+  const fixture = await agentPackagingFixture(t);
+  await stageAgentResource({
+    sourceRoot: fixture.sourceRoot,
+    candidateRoot: fixture.candidateRoot,
+    manifestText: fixture.manifestText,
+  });
+  const { integrity, resourceRoot } = await createAgentIntegrity(fixture.candidateRoot);
+  integrity.directories.agent.files = integrity.directories.agent.files.filter(
+    (file) => file.path !== 'prompts/dealbridge-agent-prompt.txt',
+  );
+  assert.throws(
+    () => assertAgentResourceIntegrityManifest(integrity),
+    /Agent prompt resource is excluded from the integrity manifest/,
+  );
+  await assert.rejects(
+    verifyAgentResourceArtifact({
+      candidateRoot: fixture.candidateRoot,
+      integrity,
+      manifestText: fixture.manifestText,
+    }),
+    /Agent prompt resource is excluded from the integrity manifest/,
+  );
+  assert.equal(
+    await fs.stat(path.join(resourceRoot, 'prompts', 'dealbridge-agent-prompt.txt')).then((stat) => stat.isFile()),
+    true,
+  );
+});
+
+test('fails verification when the candidate artifact omits the Agent prompt file', async (t) => {
+  const fixture = await agentPackagingFixture(t);
+  const staged = await stageAgentResource({
+    sourceRoot: fixture.sourceRoot,
+    candidateRoot: fixture.candidateRoot,
+    manifestText: fixture.manifestText,
+  });
+  const { integrity } = await createAgentIntegrity(fixture.candidateRoot);
+  await fs.rm(staged.candidateResolution.promptFilePath);
+  await assert.rejects(
+    verifyAgentResourceArtifact({
+      candidateRoot: fixture.candidateRoot,
+      integrity,
+      manifestText: fixture.manifestText,
+    }),
+    /Agent prompt resource is missing or empty in the candidate/,
+  );
+  const missingComparison = await compareDirectoryToManifest(
+    path.join(fixture.candidateRoot, 'resource', 'agent'),
+    integrity.directories.agent,
+  );
+  assert.equal(missingComparison.valid, false);
+  assert.ok(missingComparison.missing.includes('prompts/dealbridge-agent-prompt.txt'));
+});
+
+test('fails verification when an unexpected file is added to the Agent resource directory', async (t) => {
+  const fixture = await agentPackagingFixture(t);
+  const staged = await stageAgentResource({
+    sourceRoot: fixture.sourceRoot,
+    candidateRoot: fixture.candidateRoot,
+    manifestText: fixture.manifestText,
+  });
+  const { integrity } = await createAgentIntegrity(fixture.candidateRoot);
+  await fs.writeFile(path.join(staged.candidateResolution.resourceRoot, 'unexpected.txt'), 'extra');
+  await assert.rejects(
+    verifyAgentResourceArtifact({
+      candidateRoot: fixture.candidateRoot,
+      integrity,
+      manifestText: fixture.manifestText,
+    }),
+    /Agent resource integrity mismatch:.*unexpected: unexpected\.txt/,
+  );
+});
+
+test('stages and verifies the repository manifest Rovo Agent prompt in a temporary candidate', async (t) => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const candidateRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dealbridge-real-agent-candidate-'));
+  t.after(() => fs.rm(candidateRoot, { recursive: true, force: true }));
+  const manifestText = await fs.readFile(path.join(repoRoot, 'manifest.yml'), 'utf8');
+  const staged = await stageAgentResource({
+    sourceRoot: repoRoot,
+    candidateRoot,
+    manifestText,
+  });
+  assert.equal(staged.candidateFile, AGENT_PROMPT_REPOSITORY_PATH);
+  const repositoryPrompt = await fs.readFile(
+    path.join(repoRoot, ...AGENT_PROMPT_REPOSITORY_PATH.split('/')),
+  );
+  const stagedPrompt = await fs.readFile(staged.candidateResolution.promptFilePath);
+  assert.ok(repositoryPrompt.length > 0);
+  assert.equal(stagedPrompt.equals(repositoryPrompt), true);
+
+  const { integrity } = await createAgentIntegrity(candidateRoot);
+  const verified = await verifyAgentResourceArtifact({
+    candidateRoot,
+    integrity,
+    manifestText,
+  });
+  assert.equal(verified.promptPath, AGENT_PROMPT_REPOSITORY_PATH);
+  assert.ok(verified.files.some((file) => file.path === 'prompts/dealbridge-agent-prompt.txt'));
 });
