@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { normalizeNpmBinLaunchers } from './phase3-artifact-integrity.mjs';
 import {
+  AGENT_CANDIDATE_PROMPT_PATH,
   AGENT_INTEGRITY_ROOT,
-  AGENT_PROMPT_CANDIDATE_PATH,
   AGENT_PROMPT_REPOSITORY_PATH,
   stageAgentResource,
 } from './phase3-agent-resource.mjs';
@@ -359,7 +359,7 @@ const stagedAgentResource = await stageAgentResource({
 });
 const agentResourcePath = stagedAgentResource.candidateResolution.resourceRoot;
 assert(
-  stagedAgentResource.candidateFile === AGENT_PROMPT_CANDIDATE_PATH.slice(
+  stagedAgentResource.candidateFile === AGENT_CANDIDATE_PROMPT_PATH.slice(
     'phase3-arm64-package/'.length,
   ),
   `The Agent prompt was not staged at the expected relative path: ${stagedAgentResource.candidateFile}`,
@@ -613,7 +613,7 @@ const report = {
   uiResourceBytes: uiResource.bytes,
   uiResourceFiles: uiResource.files,
   agentResourceRoot: AGENT_INTEGRITY_ROOT,
-  agentPromptPath: AGENT_PROMPT_CANDIDATE_PATH,
+  agentPromptPath: AGENT_CANDIDATE_PROMPT_PATH,
   agentResourceBytes: agentResource.bytes,
   agentResourceFiles: agentResource.files,
   manifestBytes,

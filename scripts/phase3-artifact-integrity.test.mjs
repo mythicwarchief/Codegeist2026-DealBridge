@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createFileManifest, compareDirectoryToManifest, normalizeNpmBinLaunchers } from './phase3-artifact-integrity.mjs';
 import {
   AGENT_INTEGRITY_ROOT,
@@ -457,6 +457,125 @@ test('fails verification when an unexpected file is added to the Agent resource 
       manifestText: fixture.manifestText,
     }),
     /Agent resource integrity mismatch:.*unexpected: unexpected\.txt/,
+  );
+});
+
+test('candidate builder imports exported Agent resource API and preserves staged prompt integrity', async (t) => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const helperModule = await import('./phase3-agent-resource.mjs');
+  const builderPath = path.join(repoRoot, 'scripts', 'build-phase3-arm64-candidate.mjs');
+  const builderSource = await fs.readFile(builderPath, 'utf8');
+
+  // Confirm every named symbol imported by the builder is actually exported
+  // by the helper module, then execute a real ESM import of the builder in a
+  // child process. Setting an invalid candidate directory makes the builder
+  // stop at its post-link guard so module linking is exercised without
+  // starting candidate assembly or writing files.
+  const helperImportMatch =
+    /import\s*\{([^{}]*)\}\s*from\s*['"]\.\/phase3-agent-resource\.mjs['"]/.exec(builderSource);
+  assert.ok(
+    helperImportMatch,
+    'The candidate builder must import the shared Agent resource helper module.',
+  );
+  const importedNames = helperImportMatch[1]
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => item.split(/\s+as\s+/)[0].trim());
+  assert.ok(importedNames.length > 0, 'The candidate builder must import Agent resource symbols.');
+  for (const importedName of importedNames) {
+    assert.equal(
+      Object.hasOwn(helperModule, importedName),
+      true,
+      `The Agent resource helper does not export builder import: ${importedName}`,
+    );
+  }
+
+  const importCheck = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import(${JSON.stringify(pathToFileURL(builderPath).href)}).then(() => console.log(JSON.stringify({ linked: true }))).catch((error) => console.log(JSON.stringify({ linked: false, name: error?.name, message: error?.message })));`,
+    ],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PHASE3_CANDIDATE_DIR: path.join(os.tmpdir(), 'dealbridge-builder-import-guard'),
+      },
+    },
+  );
+  assert.equal(
+    importCheck.status,
+    0,
+    `Candidate builder import check process failed: ${importCheck.stderr}`,
+  );
+  const outputLine = importCheck.stdout.trim().split(/\r?\n/).pop();
+  const outcome = JSON.parse(outputLine);
+  if (!outcome.linked) {
+    assert.notEqual(
+      outcome.name,
+      'SyntaxError',
+      `Candidate builder failed during ES module linking: ${outcome.message}`,
+    );
+    assert.doesNotMatch(
+      outcome.message ?? '',
+      /does not provide an export named/,
+      `Candidate builder has a missing named-export mismatch: ${outcome.message}`,
+    );
+  }
+
+  assert.equal(helperModule.AGENT_RESOURCE_PATH, 'resource/agent');
+  assert.equal(helperModule.AGENT_INTEGRITY_ROOT, 'phase3-arm64-package/resource/agent');
+  assert.equal(
+    helperModule.AGENT_CANDIDATE_PROMPT_PATH,
+    'phase3-arm64-package/resource/agent/prompts/dealbridge-agent-prompt.txt',
+  );
+  assert.equal(
+    helperModule.AGENT_CANDIDATE_PROMPT_PATH,
+    path.posix.join(helperModule.AGENT_INTEGRITY_ROOT, helperModule.AGENT_PROMPT_RELATIVE_PATH),
+  );
+
+  const fixture = await agentPackagingFixture(t, {
+    promptContent: 'Builder helper contract prompt.\n',
+  });
+  const staged = await stageAgentResource({
+    sourceRoot: fixture.sourceRoot,
+    candidateRoot: fixture.candidateRoot,
+    manifestText: fixture.manifestText,
+  });
+  assert.equal(
+    path
+      .relative(fixture.candidateRoot, staged.candidateResolution.resourceRoot)
+      .split(path.sep)
+      .join('/'),
+    helperModule.AGENT_RESOURCE_PATH,
+  );
+  assert.equal(staged.candidateFile, helperModule.AGENT_PROMPT_REPOSITORY_PATH);
+  assert.equal(
+    staged.candidateResolution.promptFilePath,
+    path.join(
+      fixture.candidateRoot,
+      ...helperModule.AGENT_CANDIDATE_PROMPT_PATH.split('/').slice(1),
+    ),
+  );
+  assert.equal(
+    await fs.readFile(staged.candidateResolution.promptFilePath, 'utf8'),
+    fixture.promptContent,
+  );
+
+  const { integrity } = await createAgentIntegrity(fixture.candidateRoot);
+  const verified = await verifyAgentResourceArtifact({
+    candidateRoot: fixture.candidateRoot,
+    integrity,
+    manifestText: fixture.manifestText,
+  });
+  assert.equal(verified.resourcePath, helperModule.AGENT_RESOURCE_PATH);
+  assert.equal(verified.promptPath, helperModule.AGENT_PROMPT_REPOSITORY_PATH);
+  assert.ok(
+    verified.files.some((file) => file.path === helperModule.AGENT_PROMPT_RELATIVE_PATH),
   );
 });
 
