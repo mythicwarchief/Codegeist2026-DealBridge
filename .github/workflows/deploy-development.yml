@@ -32,6 +32,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # The source-equivalence guard compares against the full commit SHA
+          # from the verified packaging run, not just the shallow tip.
+          fetch-depth: 0
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v7
