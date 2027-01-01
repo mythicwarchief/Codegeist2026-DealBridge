@@ -2,9 +2,11 @@
 
 ## Project snapshot
 
-**Product:** DealBridge — commitment governance for Jira Cloud  
-**Platform:** Atlassian Forge (Jira global page Custom UI, resolver functions, custom Rovo Agent, five read-only Rovo actions)  
-**Status:** Deployed to the development environment on `https://mythicwarchief.atlassian.net` as app version **4.2.0**; automated verification is complete; live Jira/Rovo acceptance is pending an authenticated Atlassian session.  
+**Product:** DealBridge — commitment governance for Jira Cloud
+
+**Platform:** Atlassian Forge (Jira global page Custom UI, resolver functions, custom Rovo Agent, five read-only Rovo actions)
+
+**Status:** Deployed to the development environment on `https://mythicwarchief.atlassian.net` as app version **4.2.0**; automated verification is complete; live Jira/Rovo acceptance is pending an authenticated Atlassian session.
 **Repository:** `mythicwarchief/Codegeist2026-DealBridge`
 
 ## The problem
