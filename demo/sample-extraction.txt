@@ -1,0 +1,29 @@
+SYNTHETIC DEMO DATA — for DealBridge local/hosted walkthroughs only.
+
+Subject: Northwind ERP integration commitment — revised delivery plan
+
+Hi team,
+
+Thank you for the workshop today. As discussed, Northwind Traders would like
+DealBridge Demo Delivery to connect its warehouse order feed to the ERP
+platform.
+
+We commit to deliver the integration by 26 February 2027. Priya Nair will be
+the responsible delivery owner on our side.
+
+The delivery includes:
+1. Configure the order and inventory sync between the warehouse feed and ERP.
+2. Complete a pilot with five warehouse users.
+3. Provide an operations runbook covering retry handling and daily checks.
+
+Acceptance criteria:
+- Pilot users can create and reconcile test orders in staging.
+- The operations runbook is reviewed and approved by Northwind operations.
+- The customer signs off on the pilot results.
+
+Please note the warehouse export vendor must provide API credentials before
+testing can start; those credentials have not yet been supplied.
+
+Regards,
+Jordan Lee
+Northwind Traders (synthetic customer contact)
