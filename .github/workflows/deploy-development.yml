@@ -1,0 +1,164 @@
+name: Deploy DealBridge development
+
+# This workflow is intentionally manual-only. It deploys the exact Linux ARM64
+# candidate produced by the successful packaging run for commit 2266426 so that
+# the verified artifact, not a Windows-built package, reaches Forge.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: dealbridge-development-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-development:
+    name: Verify run 19 artifact and deploy to development
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    env:
+      TARGET_SITE: mythicwarchief.atlassian.net
+      TARGET_PRODUCT: jira
+      TARGET_ENVIRONMENT: development
+      SOURCE_COMMIT: 2266426b6fe52039222c9b85e76faca6a2eb3607
+      SOURCE_RUN_ID: '51278335705'
+      ARTIFACT_NAME: dealbridge-phase3-forge-manual-arm64-candidate
+      FORGE_CLI_PACKAGE: '@forge/cli@16.1.0'
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      # Refuse to deploy if the app payload inputs have changed since the
+      # verified packaging commit. Documentation and workflow-only commits do
+      # not alter the candidate or manifest, so they are allowed.
+      - name: Confirm source matches the verified packaging commit
+        run: |
+          if ! git cat-file -e "${SOURCE_COMMIT}^{commit}"; then
+            echo "Missing verified source commit: $SOURCE_COMMIT" >&2
+            exit 1
+          fi
+          if ! git diff --quiet "$SOURCE_COMMIT" -- manifest.yml package.json package-lock.json resource src static/hello-world scripts; then
+            echo "App payload inputs differ from verified packaging commit $SOURCE_COMMIT." >&2
+            git diff --stat "$SOURCE_COMMIT" -- manifest.yml package.json package-lock.json resource src static/hello-world scripts >&2
+            exit 1
+          fi
+          echo "App payload inputs match verified packaging commit $SOURCE_COMMIT."
+
+      - name: Confirm development-only target and existing app ID
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const manifest = fs.readFileSync('manifest.yml', 'utf8');
+          const expectedAppId = 'ari:cloud:ecosystem::app/69e2bc80-7e8f-4701-a6ab-87bd27fd1abd';
+          if (!manifest.includes(`id: ${expectedAppId}`)) {
+            throw new Error(`Manifest app ID mismatch; expected ${expectedAppId}`);
+          }
+          if (process.env.TARGET_ENVIRONMENT !== 'development') {
+            throw new Error('Refusing to deploy outside the development environment.');
+          }
+          if (process.env.TARGET_SITE !== 'mythicwarchief.atlassian.net') {
+            throw new Error('Refusing to deploy to an unexpected Atlassian site.');
+          }
+          console.log(JSON.stringify({
+            appId: expectedAppId,
+            site: process.env.TARGET_SITE,
+            product: process.env.TARGET_PRODUCT,
+            environment: process.env.TARGET_ENVIRONMENT,
+            sourceRunId: process.env.SOURCE_RUN_ID,
+            sourceCommit: process.env.SOURCE_COMMIT
+          }, null, 2));
+          NODE
+
+      - name: Download verified run 19 ARM64 artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh run download "$SOURCE_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir "$GITHUB_WORKSPACE"
+          test -f phase3-arm64-package/function/index.js
+          test -f phase3-arm64-package/resources/main/index.html
+          test -f phase3-arm64-package/resource/agent/prompts/dealbridge-agent-prompt.txt
+          test -f phase3-arm64-package-report.json
+          test -f phase3-arm64-package-integrity.json
+
+      - name: Install verifier dependencies
+        run: npm ci
+
+      - name: Verify restored artifact integrity
+        run: node ./scripts/verify-phase3-arm64-artifact.mjs
+
+      - name: Configure Forge CLI and lint
+        env:
+          CI: 'true'
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm exec --yes --package="$FORGE_CLI_PACKAGE" -- forge settings set usage-analytics false
+          npm exec --yes --package="$FORGE_CLI_PACKAGE" -- forge lint --non-interactive
+
+      - name: Deploy to Forge development environment
+        env:
+          CI: 'true'
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm exec --yes --package="$FORGE_CLI_PACKAGE" -- forge deploy --non-interactive --environment "$TARGET_ENVIRONMENT"
+
+      - name: Install or upgrade on target Jira development site
+        env:
+          CI: 'true'
+          FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+          FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          forge_cmd() {
+            npm exec --yes --package="$FORGE_CLI_PACKAGE" -- forge "$@"
+          }
+          forge_cmd install list --json > installations.json
+          cat installations.json
+          if node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const list = JSON.parse(fs.readFileSync('installations.json', 'utf8'));
+          const normalizeSite = (value) =>
+            String(value ?? '')
+              .replace(/^https?:\/\//i, '')
+              .replace(/\/$/, '')
+              .toLowerCase();
+          const targetSite = normalizeSite(process.env.TARGET_SITE);
+          const targetEnvironment = process.env.TARGET_ENVIRONMENT.toLowerCase();
+          const targetProduct = process.env.TARGET_PRODUCT.toLowerCase();
+          const match = list.find((installation) =>
+            normalizeSite(installation.site) === targetSite &&
+            String(installation.environment ?? '').toLowerCase() === targetEnvironment &&
+            String(installation.product ?? '').toLowerCase().includes(targetProduct)
+          );
+          if (match) {
+            console.log(`Found existing ${targetEnvironment} installation on ${targetSite}.`);
+          }
+          process.exit(match ? 0 : 1);
+          NODE
+          then
+            echo "Existing development installation detected; upgrading in place."
+            forge_cmd install --non-interactive --upgrade --site "https://$TARGET_SITE" --product "$TARGET_PRODUCT" --environment "$TARGET_ENVIRONMENT"
+          else
+            echo "No existing development installation detected; installing."
+            forge_cmd install --non-interactive --site "https://$TARGET_SITE" --product "$TARGET_PRODUCT" --environment "$TARGET_ENVIRONMENT"
+          fi
+          echo "Post-install installation list:"
+          forge_cmd install list --json
